@@ -1,0 +1,6 @@
+{
+  "name": "Gesture Defender",
+  "description": "An interactive browser-based arcade game where you control a spaceship and fight space aliens using real-time webcam hand tracking and hand gestures.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
