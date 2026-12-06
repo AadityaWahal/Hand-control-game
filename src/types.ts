@@ -1,14 +1,15 @@
 /**
- * Gesture Defender Types
+ * Gesture Defender — Dual-Hand Repulsor & Dead Line Types
  */
 
 export enum GestureType {
   NONE = 'NONE',
-  INDEX_POINTING = 'INDEX_POINTING',
-  FINGER_GUN = 'FINGER_GUN',
   OPEN_PALM = 'OPEN_PALM',
-  CLOSED_FIST = 'CLOSED_FIST'
+  CLOSED_FIST = 'CLOSED_FIST',
+  INDEX_POINTING = 'INDEX_POINTING'
 }
+
+export type HandSide = 'left' | 'right';
 
 export type Difficulty = 'easy' | 'normal' | 'hard';
 
@@ -27,29 +28,47 @@ export interface Landmark {
   z: number;
 }
 
-export interface TrackingResult {
+export interface SingleHandState {
+  side: HandSide;
   gesture: GestureType;
-  cursorPosition: Point2D | null; // Normalized camera position (0 to 1)
-  rawHandCenter: Point2D | null;  // Normalized palm center (0 to 1)
+  isOpenPalm: boolean;
+  screenX: number; // Mirrored [0..1], 0 = left edge, 1 = right edge
+  screenY: number; // [0..1], 0 = top, 1 = bottom
   confidence: number;
-  isLeftHand: boolean;
-  landmarks: Landmark[] | null;
+  landmarks: Landmark[];
 }
 
-export interface SpaceShipState {
+export interface DualHandTrackingResult {
+  leftHand: SingleHandState | null;
+  rightHand: SingleHandState | null;
+  handCount: number;
+  bothOpen: boolean;
+  /** Mirrored horizontal control anchor in [0..1], or null if no hand detected */
+  controlX: number | null;
+}
+
+export interface HandHudSummary {
+  handCount: number;
+  leftState: 'off' | 'ready' | 'open';
+  rightState: 'off' | 'ready' | 'open';
+  bothOpen: boolean;
+}
+
+export interface DefenderState {
   x: number;
   y: number;
   targetX: number;
-  targetY: number;
   vx: number;
-  vy: number;
   width: number;
   height: number;
   shield: number;
-  chargeProgress: number; // 0 to 1
-  isCharging: boolean;
-  hitFlash: number;       // 0 to 1
-  aimAngle: number;       // radians, -PI/2 is straight up
+  laserEnergy: number; // 0 to 100
+  isLaserFiring: boolean;
+  leftRepulsorRecoil: number;  // 0 to 1
+  rightRepulsorRecoil: number; // 0 to 1
+  leftActive: boolean;
+  rightActive: boolean;
+  hitFlash: number; // 0 to 1
 }
 
 export interface Projectile {
@@ -62,6 +81,7 @@ export interface Projectile {
   damage: number;
   color: string;
   isPlayer: boolean;
+  side?: HandSide;
 }
 
 export interface Enemy {
@@ -72,7 +92,7 @@ export interface Enemy {
   vy: number;
   width: number;
   height: number;
-  type: 'scout' | 'bomber' | 'boss' | 'kamikaze';
+  type: 'raider' | 'brute' | 'rusher' | 'boss';
   health: number;
   maxHealth: number;
   points: number;
@@ -113,7 +133,7 @@ export interface GameStats {
   highScore: number;
   wave: number;
   enemiesDefeated: number;
-  bombsDetonated: number;
-  projectilesFired: number;
+  laserKills: number;
+  breaches: number;
   elapsedTime: number; // seconds
 }
