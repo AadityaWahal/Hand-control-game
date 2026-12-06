@@ -10,7 +10,8 @@ export default function App() {
     status,
     statusMessage,
     cameraEnabled,
-    handHud,
+    handDetected,
+    detectedGesture,
     trackingResultRef,
     startCamera,
     stopCamera
@@ -22,7 +23,7 @@ export default function App() {
 
   const hasAutoStartedRef = useRef<boolean>(false);
 
-  // Automatically start the silent background webcam stream once MediaPipe is ready
+  // Automatically start the background webcam stream once MediaPipe is ready
   useEffect(() => {
     if (status === 'ready' && !cameraEnabled && !hasAutoStartedRef.current) {
       hasAutoStartedRef.current = true;
@@ -30,6 +31,7 @@ export default function App() {
     }
   }, [status, cameraEnabled, startCamera]);
 
+  // Hide optional preview if camera is turned off
   useEffect(() => {
     if (!cameraEnabled && showCameraPreview) {
       setShowCameraPreview(false);
@@ -48,13 +50,14 @@ export default function App() {
         aria-hidden="true"
       />
 
-      {/* Full-Screen Dual-Repulsor Dead Line Game */}
+      {/* Full-Screen Arcade Game */}
       <GameCanvas
         trackingResultRef={trackingResultRef}
         trackingStatus={status}
         statusMessage={statusMessage}
         cameraEnabled={cameraEnabled}
-        handHud={handHud}
+        handDetected={handDetected}
+        detectedGesture={detectedGesture}
         gameStatus={gameStatus}
         setGameStatus={setGameStatus}
         difficulty={difficulty}
@@ -65,7 +68,7 @@ export default function App() {
         onToggleCameraPreview={() => setShowCameraPreview(prev => !prev)}
       />
 
-      {/* Optional floating camera preview (off by default so camera works silently in background) */}
+      {/* Optional floating camera preview (off by default so camera works purely in background) */}
       {cameraEnabled && showCameraPreview && (
         <WebcamStream
           videoRef={videoRef}
