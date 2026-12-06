@@ -2044,6 +2044,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 </button>
               )}
             </div>
+
+            <footer className="border-t border-white/10 pt-3.5 text-center text-xs text-slate-400 space-y-0.5">
+              <div>Created by Member of Multiverse (Aaditya Wahal)</div>
+              <div className="text-slate-500">All rights reserved under Webtigo Group</div>
+            </footer>
           </div>
         </div>
       )}
@@ -2196,6 +2201,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 <RotateCcw className="w-4 h-4" />
                 Play Again
               </button>
+            </div>
+
+            <div className="pt-1 text-xs text-slate-500">
+              Created by Member of Multiverse (Aaditya Wahal) · All rights reserved under Webtigo Group
             </div>
           </div>
         </div>
