@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import {
-  ControlMode,
   GestureType,
   HandHudSummary,
   HandTrackingFrame,
   Point2D,
+  SensitivityLevel,
   TrackedHand,
   TrackingStatus
 } from '../types';
@@ -26,37 +26,150 @@ const CDN_WASM_SOURCES = [
 const MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
-const INFERENCE_INTERVAL_MS = 45;
+const INFERENCE_INTERVAL_MS = 34;
 const LOCK_GRACE_MS = 450;
+const SHADOW_HOLD_MS = 400;
+const MAX_STEP_PER_FRAME = 0.085;
+const DEADZONE = 0.0045;
 
-interface GestureDebouncer {
-  pending: GestureType;
-  count: number;
+/**
+ * Minimum sustained hold duration (ms) before switching to a new gesture.
+ * Ignores split-second fake gestures and lighting glitches while allowing
+ * an instant Open Palm -> Closed Fist snap for the Hyper-Bomb blast!
+ */
+const GESTURE_HOLD_MS: Record<GestureType, number> = {
+  [GestureType.NONE]: 260,
+  [GestureType.INDEX_UP]: 135,
+  [GestureType.INDEX_DOWN]: 175,
+  [GestureType.OPEN_PALM]: 185,
+  [GestureType.CLOSED_FIST]: 145
+};
+
+const FAST_FIST_WINDOW_MS = 850; // Window after Open Palm where Closed Fist triggers almost instantly
+const FAST_FIST_HOLD_MS = 25;    // Instant (~1 frame) detection for Open Palm -> Closed Fist BOOM
+
+const SENSITIVITY_CONFIG: Record<
+  SensitivityLevel,
+  { minX: number; maxX: number; minY: number; maxY: number; tiltGain: number }
+> = {
+  normal: { minX: 0.22, maxX: 0.78, minY: 0.22, maxY: 0.78, tiltGain: 0.22 },
+  high: { minX: 0.27, maxX: 0.73, minY: 0.26, maxY: 0.74, tiltGain: 0.35 },
+  turbo: { minX: 0.32, maxX: 0.68, minY: 0.3, maxY: 0.7, tiltGain: 0.48 }
+};
+
+function getFingerSteerAnchor(hand: TrackedHand, tiltGain: number): Point2D {
+  const lm = hand.landmarks;
+  if (!lm || lm.length < 21) {
+    return { x: hand.screenX, y: hand.screenY };
+  }
+
+  const indexMcpX = 1 - lm[5].x;
+  const indexMcpY = lm[5].y;
+  const baseX = lerp(hand.screenX, indexMcpX, 0.45);
+  const baseY = lerp(hand.screenY, indexMcpY, 0.45);
+
+  const isPointing =
+    hand.gesture === GestureType.INDEX_UP || hand.gesture === GestureType.INDEX_DOWN;
+
+  if (isPointing) {
+    const tipX = 1 - lm[8].x;
+    const tipY = lm[8].y;
+    const dirX = clamp(tipX - indexMcpX, -0.18, 0.18);
+    const dirY = clamp(tipY - indexMcpY + 0.08, -0.14, 0.14);
+    return {
+      x: baseX + dirX * (0.45 + tiltGain),
+      y: baseY + dirY * (0.25 + tiltGain * 0.3)
+    };
+  }
+
+  const wristX = 1 - lm[0].x;
+  const leanX = clamp(baseX - wristX, -0.12, 0.12);
+  return {
+    x: baseX + leanX * (tiltGain * 0.4),
+    y: baseY
+  };
+}
+
+function advanceSmoothPoint(current: Point2D | null, targetX: number, targetY: number): Point2D {
+  if (!current) {
+    return { x: targetX, y: targetY };
+  }
+  const dx = targetX - current.x;
+  const dy = targetY - current.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist < DEADZONE) {
+    return current;
+  }
+
+  const stepX = clamp(dx * 0.42, -MAX_STEP_PER_FRAME, MAX_STEP_PER_FRAME);
+  const stepY = clamp(dy * 0.42, -MAX_STEP_PER_FRAME, MAX_STEP_PER_FRAME);
+  return {
+    x: clamp(current.x + stepX, 0.03, 0.97),
+    y: clamp(current.y + stepY, 0.04, 0.96)
+  };
+}
+
+interface TimeDebouncer {
+  candidate: GestureType;
+  candidateSinceMs: number;
   stable: GestureType;
+  lastOpenPalmMs: number;
 }
 
-function createDebouncer(): GestureDebouncer {
-  return { pending: GestureType.NONE, count: 0, stable: GestureType.NONE };
+function createTimeDebouncer(): TimeDebouncer {
+  return {
+    candidate: GestureType.NONE,
+    candidateSinceMs: 0,
+    stable: GestureType.NONE,
+    lastOpenPalmMs: -10000
+  };
 }
 
-function stabilizeGesture(debouncer: GestureDebouncer, raw: GestureType): GestureType {
-  if (raw === debouncer.pending) {
-    debouncer.count += 1;
-  } else {
-    debouncer.pending = raw;
-    debouncer.count = 1;
+/**
+ * Time-based anti-glitch filter:
+ * - Ignores split-second fake gestures (135ms–260ms hold required).
+ * - Fast-tracks Closed Fist (~25ms) right after Open Palm so snapping your hand closed
+ *   detonates the Hyper-Bomb immediately without waiting through the normal dwell timer.
+ */
+function updateTimeDebouncer(deb: TimeDebouncer, raw: GestureType, nowMs: number): GestureType {
+  if (deb.stable === GestureType.OPEN_PALM) {
+    deb.lastOpenPalmMs = nowMs;
   }
-  // Instant trigger for Closed Fist detonation after Open Palm; 2 frames for other transitions
-  if (debouncer.count >= 2 || (raw === GestureType.CLOSED_FIST && debouncer.stable === GestureType.OPEN_PALM)) {
-    debouncer.stable = raw;
+
+  if (raw === deb.stable) {
+    deb.candidate = raw;
+    deb.candidateSinceMs = nowMs;
+    return deb.stable;
   }
-  return debouncer.stable;
+
+  const inFastBlastWindow =
+    raw === GestureType.CLOSED_FIST && nowMs - deb.lastOpenPalmMs <= FAST_FIST_WINDOW_MS;
+
+  if (raw !== deb.candidate) {
+    deb.candidate = raw;
+    deb.candidateSinceMs = nowMs;
+    // If snapping immediately from Open Palm to Closed Fist, commit right away!
+    if (inFastBlastWindow && FAST_FIST_HOLD_MS <= 25) {
+      deb.stable = GestureType.CLOSED_FIST;
+    }
+    return deb.stable;
+  }
+
+  const requiredMs = inFastBlastWindow ? FAST_FIST_HOLD_MS : (GESTURE_HOLD_MS[raw] ?? 160);
+  if (nowMs - deb.candidateSinceMs >= requiredMs) {
+    deb.stable = raw;
+    if (raw === GestureType.OPEN_PALM) {
+      deb.lastOpenPalmMs = nowMs;
+    }
+  }
+  return deb.stable;
 }
 
-function resetDebouncer(debouncer: GestureDebouncer) {
-  debouncer.pending = GestureType.NONE;
-  debouncer.count = 0;
-  debouncer.stable = GestureType.NONE;
+function resetTimeDebouncer(deb: TimeDebouncer) {
+  deb.candidate = GestureType.NONE;
+  deb.candidateSinceMs = 0;
+  deb.stable = GestureType.NONE;
+  deb.lastOpenPalmMs = -10000;
 }
 
 async function isLocalWasmAvailable(localBase: string): Promise<boolean> {
@@ -73,27 +186,19 @@ async function isLocalWasmAvailable(localBase: string): Promise<boolean> {
 const INITIAL_HUD: HandHudSummary = {
   handCount: 0,
   ignoredCount: 0,
-  primaryGesture: GestureType.NONE,
-  leftGesture: GestureType.NONE,
-  rightGesture: GestureType.NONE,
-  twoHandBeamActive: false,
-  bothFist: false
+  primaryGesture: GestureType.NONE
 };
 
-function isBeamPosture(g: GestureType): boolean {
-  return g === GestureType.OPEN_PALM || g === GestureType.INDEX_UP || g === GestureType.PEACE_SIGN;
-}
-
-export function useHandTracking(controlMode: ControlMode) {
+export function useHandTracking(sensitivity: SensitivityLevel = 'normal') {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const landmarkerRef = useRef<HandLandmarker | null>(null);
   const activeStreamRef = useRef<MediaStream | null>(null);
   const isInitializingRef = useRef<boolean>(false);
 
-  const controlModeRef = useRef<ControlMode>(controlMode);
+  const sensitivityRef = useRef<SensitivityLevel>(sensitivity);
   useEffect(() => {
-    controlModeRef.current = controlMode;
-  }, [controlMode]);
+    sensitivityRef.current = sensitivity;
+  }, [sensitivity]);
 
   const [status, setStatus] = useState<TrackingStatus>('idle');
   const [statusMessage, setStatusMessage] = useState<string>('Preparing hand tracker...');
@@ -110,13 +215,11 @@ export function useHandTracking(controlMode: ControlMode) {
   const lastTimestampMsRef = useRef<number>(0);
 
   const smoothControlRef = useRef<Point2D | null>(null);
-  const smoothSpreadRef = useRef<number>(0.36);
   const lastPrimaryAnchorRef = useRef<Point2D | null>(null);
   const lastPrimarySeenMsRef = useRef<number>(0);
+  const lastValidTrackMsRef = useRef<number>(0);
 
-  const primaryDebouncerRef = useRef<GestureDebouncer>(createDebouncer());
-  const leftDebouncerRef = useRef<GestureDebouncer>(createDebouncer());
-  const rightDebouncerRef = useRef<GestureDebouncer>(createDebouncer());
+  const debouncerRef = useRef<TimeDebouncer>(createTimeDebouncer());
   const lastHudSignatureRef = useRef<string>('');
 
   const initLandmarker = useCallback(async () => {
@@ -147,12 +250,13 @@ export function useHandTracking(controlMode: ControlMode) {
       for (const wasmBase of wasmSources) {
         try {
           const vision = await FilesetResolver.forVisionTasks(wasmBase);
+          // Detect up to 2 hands internally so Sticky 1-Hand Lock actively ignores bystanders/extra hands
           const optionsBase = {
             runningMode: 'VIDEO' as const,
             numHands: 2,
-            minHandDetectionConfidence: 0.5,
-            minHandPresenceConfidence: 0.5,
-            minTrackingConfidence: 0.5
+            minHandDetectionConfidence: 0.55,
+            minHandPresenceConfidence: 0.55,
+            minTrackingConfidence: 0.55
           };
 
           try {
@@ -188,7 +292,7 @@ export function useHandTracking(controlMode: ControlMode) {
   }, []);
 
   const syncHudIfChanged = useCallback((summary: HandHudSummary) => {
-    const sig = `${summary.handCount}|${summary.ignoredCount}|${summary.primaryGesture}|${summary.leftGesture}|${summary.rightGesture}|${summary.twoHandBeamActive ? 1 : 0}|${summary.bothFist ? 1 : 0}`;
+    const sig = `${summary.handCount}|${summary.ignoredCount}|${summary.primaryGesture}`;
     if (sig !== lastHudSignatureRef.current) {
       lastHudSignatureRef.current = sig;
       setHandHud(summary);
@@ -219,7 +323,6 @@ export function useHandTracking(controlMode: ControlMode) {
 
         try {
           const result = landmarker.detectForVideo(video, timestampMs);
-          const mode = controlModeRef.current;
 
           const detectedHands: TrackedHand[] = [];
           if (result.landmarks && result.landmarks.length > 0) {
@@ -245,168 +348,49 @@ export function useHandTracking(controlMode: ControlMode) {
             }
           }
 
-          if (mode === 'phone') {
-            const activeAnchor =
-              now - lastPrimarySeenMsRef.current <= LOCK_GRACE_MS ? lastPrimaryAnchorRef.current : null;
-            const { primary, ignored } = selectPrimaryHand(detectedHands, activeAnchor);
+          // Strictly 1-Hand Sticky Lock across all devices (extra hands/bystanders ignored)
+          const activeAnchor =
+            now - lastPrimarySeenMsRef.current <= LOCK_GRACE_MS ? lastPrimaryAnchorRef.current : null;
+          const { primary, ignored } = selectPrimaryHand(detectedHands, activeAnchor);
 
-            if (primary) {
-              const stableGesture = stabilizeGesture(primaryDebouncerRef.current, primary.gesture);
-              const lockedPrimary: TrackedHand = { ...primary, gesture: stableGesture };
+          if (primary) {
+            const stableGesture = updateTimeDebouncer(debouncerRef.current, primary.gesture, now);
+            const lockedPrimary: TrackedHand = { ...primary, gesture: stableGesture };
 
-              lastPrimaryAnchorRef.current = { x: primary.screenX, y: primary.screenY };
-              lastPrimarySeenMsRef.current = now;
+            lastPrimaryAnchorRef.current = { x: primary.screenX, y: primary.screenY };
+            lastPrimarySeenMsRef.current = now;
 
-              const mappedX = remapNormalized(primary.screenX, 0.14, 0.86);
-              const mappedY = remapNormalized(primary.screenY, 0.18, 0.84);
+            const cfg = SENSITIVITY_CONFIG[sensitivityRef.current];
+            const steerPt = getFingerSteerAnchor(lockedPrimary, cfg.tiltGain);
+            const mappedX = remapNormalized(steerPt.x, cfg.minX, cfg.maxX);
+            const mappedY = remapNormalized(steerPt.y, cfg.minY, cfg.maxY);
 
-              if (!smoothControlRef.current) {
-                smoothControlRef.current = { x: mappedX, y: mappedY };
-              } else {
-                smoothControlRef.current = {
-                  x: lerp(smoothControlRef.current.x, mappedX, 0.42),
-                  y: lerp(smoothControlRef.current.y, mappedY, 0.42)
-                };
-              }
+            smoothControlRef.current = advanceSmoothPoint(smoothControlRef.current, mappedX, mappedY);
+            lastValidTrackMsRef.current = now;
 
-              trackingResultRef.current = {
-                mode: 'phone',
-                primaryHand: lockedPrimary,
-                leftHand: null,
-                rightHand: null,
-                ignoredHands: ignored,
-                handCount: 1,
-                controlPoint: { ...smoothControlRef.current },
-                handSpread: 0.34,
-                twoHandBeamActive: false,
-                bothOpen: false,
-                bothFist: false
-              };
+            trackingResultRef.current = {
+              primaryHand: lockedPrimary,
+              ignoredHands: ignored,
+              handCount: 1,
+              controlPoint: { ...smoothControlRef.current }
+            };
 
-              syncHudIfChanged({
-                handCount: 1,
-                ignoredCount: ignored.length,
-                primaryGesture: stableGesture,
-                leftGesture: GestureType.NONE,
-                rightGesture: GestureType.NONE,
-                twoHandBeamActive: false,
-                bothFist: false
-              });
-            } else {
-              resetDebouncer(primaryDebouncerRef.current);
-              smoothControlRef.current = null;
-              trackingResultRef.current = null;
-              syncHudIfChanged(INITIAL_HUD);
-            }
+            syncHudIfChanged({
+              handCount: 1,
+              ignoredCount: ignored.length,
+              primaryGesture: stableGesture
+            });
           } else {
-            // === LAPTOP MODE: 1-Hand Full Twin Cannon Control + 2-Hand Beam Gun! ===
-            const foreground = detectedHands.filter(h => h.palmSpan >= 0.048);
-            const activePool = foreground.length > 0 ? foreground : detectedHands;
-            const ignored = detectedHands.filter(h => !activePool.includes(h));
-
-            let leftHand: TrackedHand | null = null;
-            let rightHand: TrackedHand | null = null;
-
-            if (activePool.length >= 2) {
-              const sorted = [...activePool].sort((a, b) => a.screenX - b.screenX);
-              leftHand = {
-                ...sorted[0],
-                side: 'left',
-                gesture: stabilizeGesture(leftDebouncerRef.current, sorted[0].gesture)
-              };
-              rightHand = {
-                ...sorted[1],
-                side: 'right',
-                gesture: stabilizeGesture(rightDebouncerRef.current, sorted[1].gesture)
-              };
-            } else if (activePool.length === 1) {
-              const single = activePool[0];
-              const stableGesture = stabilizeGesture(primaryDebouncerRef.current, single.gesture);
-              if (single.screenX < 0.5) {
-                leftHand = { ...single, side: 'left', gesture: stableGesture };
-                resetDebouncer(rightDebouncerRef.current);
-              } else {
-                rightHand = { ...single, side: 'right', gesture: stableGesture };
-                resetDebouncer(leftDebouncerRef.current);
-              }
-            } else {
-              resetDebouncer(primaryDebouncerRef.current);
-              resetDebouncer(leftDebouncerRef.current);
-              resetDebouncer(rightDebouncerRef.current);
-            }
-
-            const count = (leftHand ? 1 : 0) + (rightHand ? 1 : 0);
-            if (count > 0) {
-              let rawX: number;
-              let rawY: number;
-
-              if (leftHand && rightHand) {
-                const midX = (leftHand.screenX + rightHand.screenX) * 0.5;
-                const midY = (leftHand.screenY + rightHand.screenY) * 0.5;
-                rawX = remapNormalized(midX, 0.22, 0.78);
-                rawY = remapNormalized(midY, 0.2, 0.82);
-
-                const rawSpread = clamp(rightHand.screenX - leftHand.screenX, 0.1, 0.78);
-                smoothSpreadRef.current = lerp(smoothSpreadRef.current, rawSpread, 0.3);
-              } else {
-                const active = leftHand ?? rightHand!;
-                rawX = remapNormalized(active.screenX, 0.14, 0.86);
-                rawY = remapNormalized(active.screenY, 0.18, 0.84);
-                smoothSpreadRef.current = lerp(smoothSpreadRef.current, 0.34, 0.2);
-              }
-
-              if (!smoothControlRef.current) {
-                smoothControlRef.current = { x: rawX, y: rawY };
-              } else {
-                smoothControlRef.current = {
-                  x: lerp(smoothControlRef.current.x, rawX, 0.44),
-                  y: lerp(smoothControlRef.current.y, rawY, 0.44)
-                };
-              }
-
-              const bothOpen = Boolean(
-                leftHand?.gesture === GestureType.OPEN_PALM &&
-                  rightHand?.gesture === GestureType.OPEN_PALM
-              );
-              const bothFist = Boolean(
-                leftHand?.gesture === GestureType.CLOSED_FIST &&
-                  rightHand?.gesture === GestureType.CLOSED_FIST
-              );
-              // Raise both hands (open palms, index up, or peace) to ignite the Two-Hand Beam Gun!
-              const twoHandBeamActive = Boolean(
-                leftHand &&
-                  rightHand &&
-                  isBeamPosture(leftHand.gesture) &&
-                  isBeamPosture(rightHand.gesture)
-              );
-
-              const primaryHand = leftHand ?? rightHand;
-
+            // Brief shadow/light flicker grace: hold steady position instead of snapping back
+            if (smoothControlRef.current && now - lastValidTrackMsRef.current <= SHADOW_HOLD_MS) {
               trackingResultRef.current = {
-                mode: 'laptop',
-                primaryHand,
-                leftHand,
-                rightHand,
-                ignoredHands: ignored,
-                handCount: count,
-                controlPoint: { ...smoothControlRef.current },
-                handSpread: smoothSpreadRef.current,
-                twoHandBeamActive,
-                bothOpen,
-                bothFist
+                primaryHand: null,
+                ignoredHands: [],
+                handCount: 0,
+                controlPoint: { ...smoothControlRef.current }
               };
-
-              syncHudIfChanged({
-                handCount: count,
-                ignoredCount: ignored.length,
-                primaryGesture: primaryHand?.gesture ?? GestureType.NONE,
-                leftGesture: leftHand?.gesture ?? GestureType.NONE,
-                rightGesture: rightHand?.gesture ?? GestureType.NONE,
-                twoHandBeamActive,
-                bothFist
-              });
             } else {
-              smoothControlRef.current = null;
+              resetTimeDebouncer(debouncerRef.current);
               trackingResultRef.current = null;
               syncHudIfChanged(INITIAL_HUD);
             }
@@ -513,9 +497,7 @@ export function useHandTracking(controlMode: ControlMode) {
     trackingResultRef.current = null;
     smoothControlRef.current = null;
     lastPrimaryAnchorRef.current = null;
-    resetDebouncer(primaryDebouncerRef.current);
-    resetDebouncer(leftDebouncerRef.current);
-    resetDebouncer(rightDebouncerRef.current);
+    resetTimeDebouncer(debouncerRef.current);
 
     setCameraEnabled(false);
     syncHudIfChanged(INITIAL_HUD);

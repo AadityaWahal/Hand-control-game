@@ -2,17 +2,10 @@ import { useState, useEffect, useRef } from 'react';
 import { useHandTracking } from './hooks/useHandTracking';
 import { GameCanvas } from './components/GameCanvas';
 import { WebcamStream } from './components/WebcamStream';
-import { ControlMode, Difficulty, GameStatus } from './types';
-
-function detectDefaultControlMode(): ControlMode {
-  if (typeof window === 'undefined') return 'laptop';
-  const isNarrow = window.innerWidth < 820;
-  const isCoarsePointer = window.matchMedia?.('(pointer: coarse)').matches ?? false;
-  return isNarrow || isCoarsePointer ? 'phone' : 'laptop';
-}
+import { Difficulty, GameStatus, SensitivityLevel } from './types';
 
 export default function App() {
-  const [controlMode, setControlMode] = useState<ControlMode>(detectDefaultControlMode);
+  const [sensitivity, setSensitivity] = useState<SensitivityLevel>('normal');
 
   const {
     videoRef,
@@ -23,7 +16,7 @@ export default function App() {
     trackingResultRef,
     startCamera,
     stopCamera
-  } = useHandTracking(controlMode);
+  } = useHandTracking(sensitivity);
 
   const [gameStatus, setGameStatus] = useState<GameStatus>('title');
   const [difficulty, setDifficulty] = useState<Difficulty>('normal');
@@ -58,19 +51,19 @@ export default function App() {
         aria-hidden="true"
       />
 
-      {/* Full-Screen Dual-Version Arcade Game */}
+      {/* Full-Screen Unified 1-Hand Arcade Game */}
       <GameCanvas
         trackingResultRef={trackingResultRef}
         trackingStatus={status}
         statusMessage={statusMessage}
         cameraEnabled={cameraEnabled}
         handHud={handHud}
-        controlMode={controlMode}
-        setControlMode={setControlMode}
         gameStatus={gameStatus}
         setGameStatus={setGameStatus}
         difficulty={difficulty}
         setDifficulty={setDifficulty}
+        sensitivity={sensitivity}
+        setSensitivity={setSensitivity}
         startCamera={() => {
           void startCamera();
         }}
@@ -85,7 +78,6 @@ export default function App() {
           videoRef={videoRef}
           trackingResultRef={trackingResultRef}
           cameraEnabled={cameraEnabled}
-          controlMode={controlMode}
           onClose={() => setShowCameraPreview(false)}
         />
       )}

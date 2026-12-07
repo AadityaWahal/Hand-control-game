@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import {
-  ControlMode,
   Difficulty,
   Enemy,
   FloatingText,
@@ -11,25 +10,25 @@ import {
   HandTrackingFrame,
   Particle,
   Projectile,
+  SensitivityLevel,
+  ShockwaveBlast,
   SpaceShipState,
   StoryChapter,
   TrackingStatus,
   WeaponMode
 } from '../types';
-import { STORY_CHAPTERS, getChapterForWave } from '../storyData';
+import { CAMPAIGN_TOTAL_WAVES, STORY_CHAPTERS, getChapterForWave } from '../storyData';
 import { clamp, lerp } from '../gestureLogic';
 import {
   Camera,
   CameraOff,
   Eye,
   EyeOff,
-  Laptop,
   Maximize2,
   Minimize2,
   Pause,
   Play,
   RotateCcw,
-  Smartphone,
   Volume2,
   VolumeX
 } from 'lucide-react';
@@ -40,12 +39,12 @@ interface GameCanvasProps {
   statusMessage: string;
   cameraEnabled: boolean;
   handHud: HandHudSummary;
-  controlMode: ControlMode;
-  setControlMode: (mode: ControlMode) => void;
   gameStatus: GameStatus;
   setGameStatus: (status: GameStatus) => void;
   difficulty: Difficulty;
   setDifficulty: (diff: Difficulty) => void;
+  sensitivity: SensitivityLevel;
+  setSensitivity: (level: SensitivityLevel) => void;
   startCamera: () => void;
   stopCamera: () => void;
   showCameraPreview: boolean;
@@ -64,39 +63,43 @@ const GESTURE_NAMES: Record<GestureType, string> = {
   [GestureType.NONE]: 'Standby',
   [GestureType.INDEX_UP]: 'Index Up',
   [GestureType.INDEX_DOWN]: 'Index Down',
-  [GestureType.PEACE_SIGN]: '2-Finger Peace',
   [GestureType.OPEN_PALM]: 'Open Palm',
   [GestureType.CLOSED_FIST]: 'Closed Fist'
 };
 
 const WEAPON_LABELS: Record<WeaponMode, string> = {
   twin: 'Twin Cannons',
-  spread: '3-Way Spread',
   collecting: 'Collecting Energy',
-  nova: 'Nova Blast',
-  beam: '2-Hand Beam Gun',
+  nova: 'Hyper-Bomb Wave',
   dodge: 'Agile Dodge',
   standby: 'Ready'
 };
 
-const MAX_PARTICLES = 55;
+const MAX_PARTICLES = 56;
 const MAX_PROJECTILES = 85;
 const STAR_COUNT = 44;
 
-function readHighScore(mode: ControlMode): number {
+function readHighScore(): number {
   try {
-    const key = mode === 'laptop' ? 'gestureDefenderHighScoreLaptop' : 'gestureDefenderHighScorePhone';
-    const saved = localStorage.getItem(key);
-    return saved ? Math.max(0, parseInt(saved, 10) || 0) : 0;
+    const keys = [
+      'gestureDefenderHighScore',
+      'gestureDefenderHighScoreLaptop',
+      'gestureDefenderHighScorePhone'
+    ];
+    let best = 0;
+    for (const k of keys) {
+      const val = parseInt(localStorage.getItem(k) || '0', 10);
+      if (Number.isFinite(val) && val > best) best = val;
+    }
+    return best;
   } catch {
     return 0;
   }
 }
 
-function saveHighScore(mode: ControlMode, val: number) {
+function saveHighScore(val: number) {
   try {
-    const key = mode === 'laptop' ? 'gestureDefenderHighScoreLaptop' : 'gestureDefenderHighScorePhone';
-    localStorage.setItem(key, String(val));
+    localStorage.setItem('gestureDefenderHighScore', String(val));
   } catch {
     // Ignore storage restrictions
   }
@@ -114,12 +117,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   statusMessage,
   cameraEnabled,
   handHud,
-  controlMode,
-  setControlMode,
   gameStatus,
   setGameStatus,
   difficulty,
   setDifficulty,
+  sensitivity,
+  setSensitivity,
   startCamera,
   stopCamera,
   showCameraPreview,
@@ -135,11 +138,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
   const [stats, setStats] = useState<GameStats>(() => ({
     score: 0,
-    highScore: readHighScore(controlMode),
+    highScore: readHighScore(),
     wave: 1,
     chapter: 1,
     enemiesDefeated: 0,
-    superKills: 0,
+    bombsDetonated: 0,
     elapsedTime: 0
   }));
 
@@ -148,17 +151,15 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     charge: number;
     weapon: WeaponMode;
     isCollecting: boolean;
-    isBeam: boolean;
     bossActive: boolean;
     bossName: string;
     bossHp: number;
     bossMaxHp: number;
   }>({
     shield: 100,
-    charge: 40,
+    charge: 45,
     weapon: 'standby',
     isCollecting: false,
-    isBeam: false,
     bossActive: false,
     bossName: '',
     bossHp: 0,
@@ -169,20 +170,25 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const transmissionTimerRef = useRef<number | null>(null);
 
   const gameStatusRef = useRef<GameStatus>(gameStatus);
-  const controlModeRef = useRef<ControlMode>(controlMode);
   const difficultyRef = useRef<Difficulty>(difficulty);
   const soundEnabledRef = useRef<boolean>(soundEnabled);
   const endlessAfterVictoryRef = useRef<boolean>(false);
 
+  const scoreRef = useRef<number>(0);
+  const highScoreRef = useRef<number>(readHighScore());
+  const savedHighScoreRef = useRef<number>(highScoreRef.current);
+  const waveRef = useRef<number>(1);
+  const chapterRef = useRef<number>(1);
+  const enemiesDefeatedRef = useRef<number>(0);
+  const bombsDetonatedRef = useRef<number>(0);
+  const elapsedTimeRef = useRef<number>(0);
+  const bossActiveRef = useRef<boolean>(false);
+  const spawnedBossChaptersRef = useRef<Set<number>>(new Set());
+  const statsDirtyRef = useRef<boolean>(false);
+
   useEffect(() => {
     gameStatusRef.current = gameStatus;
   }, [gameStatus]);
-
-  useEffect(() => {
-    controlModeRef.current = controlMode;
-    highScoreRef.current = readHighScore(controlMode);
-    setStats(prev => ({ ...prev, highScore: highScoreRef.current }));
-  }, [controlMode]);
 
   useEffect(() => {
     difficultyRef.current = difficulty;
@@ -208,39 +214,29 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     height: 52,
     shield: 100,
     maxShield: 100,
-    chargeEnergy: 40,
+    chargeEnergy: 45,
     isCollecting: false,
-    isBeamActive: false,
-    beamHalfWidth: 24,
     leftRecoil: 0,
     rightRecoil: 0,
     hitFlash: 0,
     activeWeapon: 'standby'
   });
 
-  const scoreRef = useRef<number>(0);
-  const highScoreRef = useRef<number>(readHighScore(controlMode));
-  const waveRef = useRef<number>(1);
-  const chapterRef = useRef<number>(1);
-  const enemiesDefeatedRef = useRef<number>(0);
-  const superKillsRef = useRef<number>(0);
-  const elapsedTimeRef = useRef<number>(0);
-  const bossActiveRef = useRef<boolean>(false);
-  const spawnedBossChaptersRef = useRef<Set<number>>(new Set());
-
   const projectilesRef = useRef<Projectile[]>([]);
   const enemiesRef = useRef<Enemy[]>([]);
+  const shockwavesRef = useRef<ShockwaveBlast[]>([]);
   const particlesRef = useRef<Particle[]>([]);
   const floatingTextsRef = useRef<FloatingText[]>([]);
   const starsRef = useRef<Star[]>([]);
 
   const screenShakeRef = useRef<number>(0);
+  const blastFlashRef = useRef<number>(0);
+  const novaWeaponTimerRef = useRef<number>(0);
   const lastPlasmaTimeRef = useRef<number>(0);
-  const lastSpreadTimeRef = useRef<number>(0);
   const lastFistBlastTimeRef = useRef<number>(0);
-  const lastBeamTickRef = useRef<number>(0);
   const spawnTimerRef = useRef<number>(0);
   const lastHudSyncRef = useRef<number>(0);
+  const lastHandSeenMsRef = useRef<number>(0);
   const uidCounterRef = useRef<number>(0);
   const collectAnimPhaseRef = useRef<number>(0);
 
@@ -269,7 +265,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     transmissionTimerRef.current = window.setTimeout(() => {
       setActiveTransmission(null);
       transmissionTimerRef.current = null;
-    }, 4600);
+    }, 4800);
   }, []);
 
   useEffect(() => {
@@ -297,7 +293,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   }, []);
 
   const playSound = useCallback(
-    (type: 'plasma' | 'spread' | 'pulse' | 'hit' | 'nova' | 'damage' | 'boss' | 'shield' | 'victory') => {
+    (type: 'plasma' | 'hit' | 'nova' | 'damage' | 'boss' | 'shield' | 'victory') => {
       if (!soundEnabledRef.current) return;
       try {
         if (!audioCtxRef.current) {
@@ -325,22 +321,6 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
           osc.start(now);
           osc.stop(now + 0.08);
-        } else if (type === 'spread') {
-          osc.type = 'sawtooth';
-          osc.frequency.setValueAtTime(520, now);
-          osc.frequency.exponentialRampToValueAtTime(170, now + 0.11);
-          gain.gain.setValueAtTime(0.05, now);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
-          osc.start(now);
-          osc.stop(now + 0.11);
-        } else if (type === 'pulse') {
-          osc.type = 'sawtooth';
-          osc.frequency.setValueAtTime(340, now);
-          osc.frequency.exponentialRampToValueAtTime(95, now + 0.18);
-          gain.gain.setValueAtTime(0.095, now);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
-          osc.start(now);
-          osc.stop(now + 0.18);
         } else if (type === 'hit') {
           osc.type = 'square';
           osc.frequency.setValueAtTime(200, now);
@@ -352,19 +332,31 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         } else if (type === 'shield') {
           osc.type = 'sine';
           osc.frequency.setValueAtTime(520, now);
-          osc.frequency.exponentialRampToValueAtTime(840, now + 0.08);
+          osc.frequency.exponentialRampToValueAtTime(860, now + 0.09);
           gain.gain.setValueAtTime(0.045, now);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
           osc.start(now);
-          osc.stop(now + 0.08);
+          osc.stop(now + 0.09);
         } else if (type === 'nova') {
           osc.type = 'sawtooth';
-          osc.frequency.setValueAtTime(165, now);
-          osc.frequency.exponentialRampToValueAtTime(36, now + 0.44);
+          osc.frequency.setValueAtTime(170, now);
+          osc.frequency.exponentialRampToValueAtTime(34, now + 0.48);
           gain.gain.setValueAtTime(0.16, now);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.44);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
           osc.start(now);
-          osc.stop(now + 0.44);
+          osc.stop(now + 0.48);
+
+          const sub = ctx.createOscillator();
+          const subGain = ctx.createGain();
+          sub.type = 'sine';
+          sub.frequency.setValueAtTime(90, now);
+          sub.frequency.exponentialRampToValueAtTime(26, now + 0.54);
+          subGain.gain.setValueAtTime(0.2, now);
+          subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.54);
+          sub.connect(subGain);
+          subGain.connect(ctx.destination);
+          sub.start(now);
+          sub.stop(now + 0.54);
         } else if (type === 'damage') {
           osc.type = 'sawtooth';
           osc.frequency.setValueAtTime(140, now);
@@ -411,7 +403,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           radius: 14,
           maxRadius: ringMaxRadius,
           color,
-          alpha: 0.9,
+          alpha: 0.85,
           decay: 1.9,
           style: 'ring'
         });
@@ -443,13 +435,19 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   }, []);
 
   const syncStatsSnapshot = useCallback(() => {
+    statsDirtyRef.current = false;
+    if (highScoreRef.current > savedHighScoreRef.current) {
+      savedHighScoreRef.current = highScoreRef.current;
+      saveHighScore(highScoreRef.current);
+      setIsNewHighScore(true);
+    }
     setStats({
       score: scoreRef.current,
       highScore: highScoreRef.current,
       wave: waveRef.current,
       chapter: chapterRef.current,
       enemiesDefeated: enemiesDefeatedRef.current,
-      superKills: superKillsRef.current,
+      bombsDetonated: bombsDetonatedRef.current,
       elapsedTime: Math.floor(elapsedTimeRef.current)
     });
   }, []);
@@ -462,18 +460,28 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     waveRef.current = 1;
     chapterRef.current = 1;
     enemiesDefeatedRef.current = 0;
-    superKillsRef.current = 0;
+    bombsDetonatedRef.current = 0;
     elapsedTimeRef.current = 0;
     bossActiveRef.current = false;
     endlessAfterVictoryRef.current = false;
     spawnedBossChaptersRef.current = new Set();
+    statsDirtyRef.current = false;
 
     projectilesRef.current = [];
     enemiesRef.current = [];
+    shockwavesRef.current = [];
     particlesRef.current = [];
     floatingTextsRef.current = [];
     screenShakeRef.current = 0;
+    blastFlashRef.current = 0;
+    novaWeaponTimerRef.current = 0;
     spawnTimerRef.current = 0.35;
+
+    // Clear stale mouse position from clicking Start so ship never snaps back to the Start button on hand flicker
+    pointerRef.current.active = false;
+    pointerRef.current.firing = false;
+    pointerRef.current.collecting = false;
+    pointerRef.current.detonateQueued = false;
 
     shipRef.current = {
       x: width * 0.5,
@@ -488,8 +496,6 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       maxShield: 100,
       chargeEnergy: 45,
       isCollecting: false,
-      isBeamActive: false,
-      beamHalfWidth: 24,
       leftRecoil: 0,
       rightRecoil: 0,
       hitFlash: 0,
@@ -503,7 +509,6 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       charge: 45,
       weapon: 'standby',
       isCollecting: false,
-      isBeam: false,
       bossActive: false,
       bossName: '',
       bossHp: 0,
@@ -512,12 +517,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
     syncStatsSnapshot();
     setGameStatus('playing');
-
-    if (controlModeRef.current === 'laptop') {
-      showTransmission(STORY_CHAPTERS[0]);
-    } else {
-      setActiveTransmission(null);
-    }
+    showTransmission(STORY_CHAPTERS[0]);
   }, [ensureAudioInit, setGameStatus, showTransmission, syncStatsSnapshot]);
 
   const continueEndless = useCallback(() => {
@@ -620,25 +620,24 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       projectilesRef.current.push({ ...proj, id: `p_${++uidCounterRef.current}` });
     };
 
-    const handleEnemyKilled = (enemy: Enemy) => {
+    const handleEnemyKilled = (enemy: Enemy, fromShockwave = false) => {
       scoreRef.current += enemy.points;
       enemiesDefeatedRef.current += 1;
-      shipRef.current.chargeEnergy = Math.min(100, shipRef.current.chargeEnergy + (enemy.isBoss ? 35 : 5));
-      pushParticles(enemy.x, enemy.y, enemy.color, enemy.isBoss ? 18 : 7, enemy.isBoss ? 90 : 34);
+      statsDirtyRef.current = true;
+      shipRef.current.chargeEnergy = Math.min(100, shipRef.current.chargeEnergy + (enemy.isBoss ? 35 : fromShockwave ? 0 : 5));
+      pushParticles(enemy.x, enemy.y, enemy.color, enemy.isBoss ? 16 : fromShockwave ? 5 : 7, enemy.isBoss ? 86 : 30);
       pushFloatingText(enemy.x, enemy.y - 10, `+${enemy.points}`, enemy.color, enemy.isBoss ? 18 : 13);
 
       if (scoreRef.current > highScoreRef.current) {
         highScoreRef.current = scoreRef.current;
-        saveHighScore(controlModeRef.current, highScoreRef.current);
-        setIsNewHighScore(true);
       }
 
       if (enemy.isBoss) {
         bossActiveRef.current = false;
-        screenShakeRef.current = 12;
+        screenShakeRef.current = 10;
         playSound('victory');
 
-        if (enemy.type === 'sovereign' && controlModeRef.current === 'laptop' && !endlessAfterVictoryRef.current) {
+        if (enemy.type === 'sovereign' && !endlessAfterVictoryRef.current) {
           syncStatsSnapshot();
           setGameStatus('victory');
           return;
@@ -649,83 +648,60 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       if (targetWave > waveRef.current) {
         waveRef.current = targetWave;
         const newCh = getChapterForWave(targetWave);
-        if (controlModeRef.current === 'laptop' && newCh.chapter > chapterRef.current) {
+        if (newCh.chapter > chapterRef.current) {
           chapterRef.current = newCh.chapter;
           showTransmission(newCh);
         } else {
           pushFloatingText(viewportRef.current.width * 0.5, viewportRef.current.height * 0.32, `Wave ${targetWave}`, '#38bdf8', 22);
         }
       }
-      syncStatsSnapshot();
     };
 
-    const triggerClosedFistBlast = (x: number, y: number, supercharged: boolean) => {
+    // Smooth, zero-glitch expanding physical ShockwaveBlast on Closed Fist
+    const triggerHyperBomb = (x: number, y: number) => {
       const now = performance.now();
-      if (now - lastFistBlastTimeRef.current < 450) return;
+      if (now - lastFistBlastTimeRef.current < 480) return;
 
       const ship = shipRef.current;
+      if (ship.chargeEnergy < 35) return;
 
-      if (ship.chargeEnergy >= 60) {
-        // Full / Major Hyper-Nova Detonation!
-        lastFistBlastTimeRef.current = now;
-        const fullPower = ship.chargeEnergy >= 95 || supercharged;
-        ship.chargeEnergy = 0;
-        screenShakeRef.current = fullPower ? 13 : 9;
-        playSound('nova');
+      lastFistBlastTimeRef.current = now;
+      const fullPower = ship.chargeEnergy >= 90;
+      const powerRatio = clamp(ship.chargeEnergy / 100, 0.35, 1);
+      ship.chargeEnergy = 0;
+      bombsDetonatedRef.current += 1;
+      statsDirtyRef.current = true;
+      novaWeaponTimerRef.current = 0.45;
 
-        const { width, height } = viewportRef.current;
-        const blastRadius = fullPower ? Math.max(width, height) * 0.65 : Math.max(width, height) * 0.4;
-        pushParticles(x, y, fullPower ? '#f59e0b' : '#fb7185', 18, blastRadius);
-        pushFloatingText(
-          x,
-          y - 34,
-          supercharged ? 'DUAL FIST SUPERNOVA!' : fullPower ? 'HYPER-NOVA DETONATION!' : 'NOVA SHOCKWAVE!',
-          '#fbbf24',
-          18
-        );
+      screenShakeRef.current = fullPower ? 10 : 6.5;
+      blastFlashRef.current = fullPower ? 0.18 : 0.11;
+      playSound('nova');
 
-        // Clear all enemy bullets on screen
-        projectilesRef.current = projectilesRef.current.filter(p => p.isPlayer);
+      const { width, height } = viewportRef.current;
+      const maxRadius = fullPower
+        ? Math.hypot(width, height) * 0.96
+        : Math.max(width, height) * (0.34 + powerRatio * 0.38);
 
-        const remaining: Enemy[] = [];
-        for (const enemy of enemiesRef.current) {
-          const dist = Math.hypot(enemy.x - x, enemy.y - y);
-          if (fullPower || dist <= blastRadius) {
-            const dmg = enemy.isBoss ? (fullPower ? 210 : 120) : 999;
-            enemy.health -= dmg;
-            enemy.hitFlash = 1;
-            if (enemy.health <= 0) {
-              superKillsRef.current += 1;
-              handleEnemyKilled(enemy);
-            } else {
-              remaining.push(enemy);
-            }
-          } else {
-            remaining.push(enemy);
-          }
-        }
-        enemiesRef.current = remaining;
-      } else if (ship.chargeEnergy >= 22) {
-        // Quick Concussion Pulse Shot (shoot collected energy directly straight ahead!)
-        lastFistBlastTimeRef.current = now;
-        ship.chargeEnergy = Math.max(0, ship.chargeEnergy - 22);
-        ship.leftRecoil = 1;
-        ship.rightRecoil = 1;
-        playSound('pulse');
-        pushParticles(x, y - 24, '#fbbf24', 5);
-        fireProjectile({
-          x,
-          y: y - 28,
-          vx: 0,
-          vy: -820,
-          radius: 13,
-          damage: 78,
-          color: '#fbbf24',
-          isPlayer: true,
-          kind: 'pulse',
-          life: 1.5
-        });
-      }
+      shockwavesRef.current.push({
+        x,
+        y,
+        radius: 26,
+        maxRadius,
+        speed: fullPower ? 1240 : 1000,
+        alpha: 1,
+        damageBoss: fullPower ? 260 : Math.round(115 + powerRatio * 105),
+        color: fullPower ? '#fbbf24' : '#fb7185',
+        hitEnemyIds: new Set<string>()
+      });
+
+      pushParticles(x, y, fullPower ? '#fbbf24' : '#fb7185', fullPower ? 16 : 10);
+      pushFloatingText(
+        x,
+        y - 38,
+        fullPower ? 'HYPER-BOMB BOOM!' : 'SHOCKWAVE BLAST!',
+        fullPower ? '#fbbf24' : '#fda4af',
+        fullPower ? 21 : 17
+      );
     };
 
     const spawnEnemy = (w: number) => {
@@ -735,19 +711,16 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       const margin = 52;
       const x = margin + Math.random() * Math.max(60, w - margin * 2);
 
-      const isLaptop = controlModeRef.current === 'laptop';
       const shouldSpawnCarrier =
-        !bossActiveRef.current &&
-        ((isLaptop && wave === 5 && !spawnedBossChaptersRef.current.has(3)) ||
-          (!isLaptop && wave > 0 && wave % 4 === 0 && !spawnedBossChaptersRef.current.has(wave)));
+        !bossActiveRef.current && wave >= 5 && wave < 9 && !spawnedBossChaptersRef.current.has(3);
       const shouldSpawnSovereign =
-        !bossActiveRef.current && isLaptop && wave >= 9 && !spawnedBossChaptersRef.current.has(5);
+        !bossActiveRef.current && wave >= 9 && !spawnedBossChaptersRef.current.has(5);
 
       if (shouldSpawnSovereign) {
         bossActiveRef.current = true;
         spawnedBossChaptersRef.current.add(5);
         playSound('boss');
-        const hp = Math.round(940 * diffMult);
+        const hp = Math.round(920 * diffMult);
         enemiesRef.current.push({
           id,
           x: w * 0.5,
@@ -773,7 +746,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
       if (shouldSpawnCarrier) {
         bossActiveRef.current = true;
-        spawnedBossChaptersRef.current.add(isLaptop ? 3 : wave);
+        spawnedBossChaptersRef.current.add(3);
         playSound('boss');
         const hp = Math.round((460 + wave * 42) * diffMult);
         enemiesRef.current.push({
@@ -886,23 +859,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     const tick = (now: number) => {
       const dt = Math.min((now - lastTime) / 1000, 0.05);
       lastTime = now;
-      collectAnimPhaseRef.current += dt * 4.2;
+      collectAnimPhaseRef.current += dt * 4.4;
 
       const canvas = canvasRef.current;
       const ctx = canvas?.getContext('2d');
       const { width: w, height: h } = viewportRef.current;
       const status = gameStatusRef.current;
-      const mode = controlModeRef.current;
       const frame = trackingResultRef.current;
 
-      // Hands-free launch on Title screen: hold Index Up or Open Palm for ~0.7s
+      // Hands-free launch on Title screen: hold Index Up or Open Palm for ~0.72s
       if (status === 'title') {
-        const holdingLaunch =
-          Boolean(
-            frame?.primaryHand &&
-              (frame.primaryHand.gesture === GestureType.INDEX_UP ||
-                frame.primaryHand.gesture === GestureType.OPEN_PALM)
-          ) || Boolean(frame?.twoHandBeamActive);
+        const g = frame?.primaryHand?.gesture ?? GestureType.NONE;
+        const holdingLaunch = g === GestureType.INDEX_UP || g === GestureType.OPEN_PALM;
 
         if (holdingLaunch) {
           launchHoldSeconds += dt;
@@ -936,56 +904,31 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ship.leftRecoil = Math.max(0, ship.leftRecoil - dt * 6);
         ship.rightRecoil = Math.max(0, ship.rightRecoil - dt * 6);
         ship.hitFlash = Math.max(0, ship.hitFlash - dt * 3.5);
-        screenShakeRef.current = Math.max(0, screenShakeRef.current - dt * 28);
+        screenShakeRef.current = Math.max(0, screenShakeRef.current - dt * 26);
+        blastFlashRef.current = Math.max(0, blastFlashRef.current - dt * 0.9);
+        novaWeaponTimerRef.current = Math.max(0, novaWeaponTimerRef.current - dt);
 
         let fireTwinCannons = false;
-        let fireSpread = false;
         let wantCollect = false;
         let wantFistBlast = false;
-        let superchargedBlast = false;
-        let wantTwoHandBeam = false;
         let agileDodge = false;
 
         if (frame && frame.controlPoint) {
+          lastHandSeenMsRef.current = now;
+          pointerRef.current.active = false;
           ship.targetX = clamp(frame.controlPoint.x * w, 38, w - 38);
           ship.targetY = clamp(frame.controlPoint.y * h, h * 0.24, h - 46);
 
-          if (mode === 'laptop' && frame.handCount === 2) {
-            // Two Hands active in Laptop Mode -> Beam Gun OR Dual-Fist Supernova!
-            if (frame.bothFist) {
-              wantFistBlast = true;
-              superchargedBlast = true;
-            } else if (frame.twoHandBeamActive) {
-              // Spread between hands adjusts Beam Gun width (narrow = high-DPS focus, wide = sweep)
-              ship.beamHalfWidth = lerp(ship.beamHalfWidth, clamp(frame.handSpread * 56, 16, 42), 0.25);
-              if (ship.chargeEnergy > 4) {
-                wantTwoHandBeam = true;
-              } else {
-                // Out of beam energy -> keep firing both twin cannons seamlessly!
-                fireTwinCannons = true;
-              }
-            } else {
-              // One hand fist + one hand open -> prioritize collecting or twin fire
-              const g = frame.primaryHand?.gesture ?? GestureType.NONE;
-              if (g === GestureType.OPEN_PALM) wantCollect = true;
-              else if (g === GestureType.INDEX_UP) fireTwinCannons = true;
-              else if (g === GestureType.PEACE_SIGN) fireSpread = true;
-            }
-          } else {
-            // Single-Hand Control (Phone/Exhibition Mode OR 1-Hand Play in Laptop Mode)
-            // Fires BOTH ship cannons together automatically!
-            const g = frame.primaryHand?.gesture ?? GestureType.NONE;
-            if (g === GestureType.INDEX_UP) {
-              fireTwinCannons = true;
-            } else if (g === GestureType.PEACE_SIGN) {
-              fireSpread = true;
-            } else if (g === GestureType.OPEN_PALM) {
-              wantCollect = true;
-            } else if (g === GestureType.CLOSED_FIST) {
-              wantFistBlast = true;
-            } else if (g === GestureType.INDEX_DOWN) {
-              agileDodge = true;
-            }
+          // Unified 1-Hand Controls across Phone & Laptop (extra hands auto-ignored)
+          const g = frame.primaryHand?.gesture ?? GestureType.NONE;
+          if (g === GestureType.INDEX_UP) {
+            fireTwinCannons = true;
+          } else if (g === GestureType.OPEN_PALM) {
+            wantCollect = true;
+          } else if (g === GestureType.CLOSED_FIST) {
+            wantFistBlast = true;
+          } else if (g === GestureType.INDEX_DOWN) {
+            agileDodge = true;
           }
         } else {
           // Seamless Keyboard / Mouse / Touch fallback
@@ -1001,7 +944,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             pointerRef.current.active = false;
             ship.targetX = clamp(ship.targetX + kx * moveSpeed * dt, 38, w - 38);
             ship.targetY = clamp(ship.targetY + ky * moveSpeed * dt, h * 0.24, h - 46);
-          } else if (pointerRef.current.active) {
+          } else if (pointerRef.current.active && now - lastHandSeenMsRef.current > 900) {
+            // Only fall back to mouse/touch if no hand has been seen for >900ms (never snap back during shadow flicker)
             ship.targetX = clamp(pointerRef.current.x, 38, w - 38);
             ship.targetY = clamp(pointerRef.current.y, h * 0.24, h - 46);
           }
@@ -1013,59 +957,38 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             wantFistBlast = true;
             pointerRef.current.detonateQueued = false;
           }
-          if (keys.has('KeyB') && mode === 'laptop' && ship.chargeEnergy > 4) {
-            wantTwoHandBeam = true;
+          if (keys.has('Space') || pointerRef.current.firing) {
+            fireTwinCannons = true;
           }
-          if (keys.has('KeyQ') || keys.has('Digit2')) fireSpread = true;
-          if (keys.has('Space') || pointerRef.current.firing) fireTwinCannons = true;
         }
 
         ship.isCollecting = wantCollect;
-        ship.isBeamActive = wantTwoHandBeam;
 
-        const followRate = agileDodge ? 0.32 : wantCollect ? 0.18 : 0.24;
+        // Smooth, teleport-proof ship motion with velocity ceiling (preserves approved sensitivity)
+        const followRate = agileDodge ? 0.36 : wantCollect ? 0.24 : 0.3;
+        const alpha = 1 - Math.pow(1 - followRate, dt * 60);
+        const maxStep = 1050 * dt;
         const prevX = ship.x;
         const prevY = ship.y;
-        ship.x = lerp(ship.x, ship.targetX, 1 - Math.pow(1 - followRate, dt * 60));
-        ship.y = lerp(ship.y, ship.targetY, 1 - Math.pow(1 - followRate, dt * 60));
+        const moveX = clamp((ship.targetX - ship.x) * alpha, -maxStep, maxStep);
+        const moveY = clamp((ship.targetY - ship.y) * alpha, -maxStep, maxStep);
+        ship.x += moveX;
+        ship.y += moveY;
         ship.vx = (ship.x - prevX) / Math.max(dt, 0.001);
         ship.vy = (ship.y - prevY) / Math.max(dt, 0.001);
 
         // Energy collection with Open Palm (fast visual collection + slow passive regen)
         if (wantCollect) {
-          ship.chargeEnergy = Math.min(100, ship.chargeEnergy + dt * 38);
-        } else if (!wantTwoHandBeam) {
-          ship.chargeEnergy = Math.min(100, ship.chargeEnergy + dt * 5);
+          ship.chargeEnergy = Math.min(100, ship.chargeEnergy + dt * 42);
+        } else {
+          ship.chargeEnergy = Math.min(100, ship.chargeEnergy + dt * 4.5);
         }
 
         // Execute Active Weapon / Gesture Action
-        if (wantFistBlast) {
-          triggerClosedFistBlast(ship.x, ship.y, superchargedBlast);
+        if (wantFistBlast && ship.chargeEnergy >= 35) {
+          triggerHyperBomb(ship.x, ship.y);
           ship.activeWeapon = 'nova';
-        } else if (wantTwoHandBeam) {
-          ship.activeWeapon = 'beam';
-          ship.chargeEnergy = Math.max(0, ship.chargeEnergy - dt * 22);
-
-          // Narrower focused beam deals higher single-target DPS; wider beam sweeps multiple lanes
-          const focusBonus = ship.beamHalfWidth < 22 ? 25 : 17;
-          if (now - lastBeamTickRef.current >= 70) {
-            lastBeamTickRef.current = now;
-            for (let i = enemiesRef.current.length - 1; i >= 0; i--) {
-              const e = enemiesRef.current[i];
-              if (e.y < ship.y && Math.abs(e.x - ship.x) < ship.beamHalfWidth + e.width * 0.46) {
-                e.health -= focusBonus;
-                e.hitFlash = 1;
-                pushParticles(e.x, e.y + e.height * 0.25, '#fbbf24', 2);
-                if (e.health <= 0) {
-                  enemiesRef.current.splice(i, 1);
-                  superKillsRef.current += 1;
-                  handleEnemyKilled(e);
-                }
-              }
-            }
-          }
         } else {
-          // Both twin cannons ALWAYS fire together with 1 hand!
           if (fireTwinCannons && now - lastPlasmaTimeRef.current >= 145) {
             lastPlasmaTimeRef.current = now;
             ship.leftRecoil = 1;
@@ -1074,9 +997,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               x: ship.x - 17,
               y: ship.y - 24,
               vx: 0,
-              vy: -780,
+              vy: -790,
               radius: 4.5,
-              damage: 17,
+              damage: 18,
               color: '#38bdf8',
               isPlayer: true,
               kind: 'plasma',
@@ -1086,9 +1009,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               x: ship.x + 17,
               y: ship.y - 24,
               vx: 0,
-              vy: -780,
+              vy: -790,
               radius: 4.5,
-              damage: 17,
+              damage: 18,
               color: '#38bdf8',
               isPlayer: true,
               kind: 'plasma',
@@ -1097,33 +1020,51 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             playSound('plasma');
           }
 
-          if (fireSpread && now - lastSpreadTimeRef.current >= 235) {
-            lastSpreadTimeRef.current = now;
-            ship.leftRecoil = 1;
-            ship.rightRecoil = 1;
-            const angles = [-0.26, 0, 0.26];
-            for (const ang of angles) {
-              fireProjectile({
-                x: ship.x,
-                y: ship.y - 24,
-                vx: Math.sin(ang) * 700,
-                vy: -Math.cos(ang) * 700,
-                radius: 4.5,
-                damage: 14,
-                color: '#34d399',
-                isPlayer: true,
-                kind: 'spread',
-                life: 1.4
-              });
-            }
-            playSound('spread');
-          }
-
-          if (wantCollect) ship.activeWeapon = 'collecting';
-          else if (fireSpread) ship.activeWeapon = 'spread';
+          if (novaWeaponTimerRef.current > 0) ship.activeWeapon = 'nova';
+          else if (wantCollect) ship.activeWeapon = 'collecting';
           else if (fireTwinCannons) ship.activeWeapon = 'twin';
           else if (agileDodge) ship.activeWeapon = 'dodge';
           else ship.activeWeapon = 'standby';
+        }
+
+        // Update Expanding Physical Shockwave Blasts (silky-smooth sweep, batched stats sync!)
+        for (let sIdx = shockwavesRef.current.length - 1; sIdx >= 0; sIdx--) {
+          const sw = shockwavesRef.current[sIdx];
+          sw.radius += sw.speed * dt;
+          const progress = clamp(sw.radius / sw.maxRadius, 0, 1);
+          sw.alpha = Math.max(0, 1 - Math.pow(progress, 1.5));
+
+          // Vaporize enemy bullets touched by the expanding shockwave
+          for (let pIdx = projectilesRef.current.length - 1; pIdx >= 0; pIdx--) {
+            const p = projectilesRef.current[pIdx];
+            if (!p.isPlayer && Math.hypot(p.x - sw.x, p.y - sw.y) <= sw.radius + 16) {
+              pushParticles(p.x, p.y, sw.color, 1);
+              projectilesRef.current.splice(pIdx, 1);
+            }
+          }
+
+          // Blast enemies physically as the expanding wave sweeps over them
+          for (let eIdx = enemiesRef.current.length - 1; eIdx >= 0; eIdx--) {
+            const e = enemiesRef.current[eIdx];
+            if (sw.hitEnemyIds.has(e.id)) continue;
+            const dist = Math.hypot(e.x - sw.x, e.y - sw.y);
+            if (dist <= sw.radius + e.width * 0.42) {
+              sw.hitEnemyIds.add(e.id);
+              const dmg = e.isBoss ? sw.damageBoss : 999;
+              e.health -= dmg;
+              e.hitFlash = 1;
+              if (e.health <= 0) {
+                enemiesRef.current.splice(eIdx, 1);
+                handleEnemyKilled(e, true);
+              } else {
+                pushParticles(e.x, e.y, sw.color, 6);
+              }
+            }
+          }
+
+          if (sw.radius >= sw.maxRadius || sw.alpha <= 0.02) {
+            shockwavesRef.current.splice(sIdx, 1);
+          }
         }
 
         // Enemy Spawning
@@ -1158,24 +1099,21 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               ) {
                 e.health -= p.damage;
                 e.hitFlash = 1;
-                pushParticles(p.x, p.y, p.color, p.kind === 'pulse' ? 8 : 3, p.kind === 'pulse' ? 42 : undefined);
+                pushParticles(p.x, p.y, p.color, 3);
                 playSound('hit');
 
                 if (e.health <= 0) {
                   enemiesRef.current.splice(j, 1);
                   handleEnemyKilled(e);
                 }
-                if (p.kind !== 'pulse') {
-                  consumed = true;
-                  break;
-                }
+                consumed = true;
+                break;
               }
             }
             if (consumed) projectilesRef.current.splice(i, 1);
           } else {
             const dist = Math.hypot(p.x - ship.x, p.y - ship.y);
-            if (ship.isCollecting && dist < 42 + p.radius) {
-              // Soft energy absorption shield while collecting with Open Palm!
+            if (ship.isCollecting && dist < 46 + p.radius) {
               projectilesRef.current.splice(i, 1);
               ship.chargeEnergy = Math.min(100, ship.chargeEnergy + 10);
               pushParticles(p.x, p.y, '#fb7185', 4);
@@ -1271,7 +1209,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             const dmg = ship.isCollecting ? 8 : 20;
             ship.shield = Math.max(0, ship.shield - dmg);
             ship.hitFlash = 1;
-            screenShakeRef.current = 9;
+            screenShakeRef.current = 8;
             playSound('damage');
             if (!e.isBoss) {
               pushParticles(e.x, e.y, e.color, 7);
@@ -1310,6 +1248,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           if (ft.alpha <= 0) floatingTextsRef.current.splice(i, 1);
         }
 
+        // Batched ~10Hz HUD + Stats sync (zero frame stutter during big shockwave multi-kills!)
         if (now - lastHudSyncRef.current >= 95) {
           lastHudSyncRef.current = now;
           const boss = enemiesRef.current.find(e => e.isBoss);
@@ -1318,16 +1257,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             charge: Math.round(ship.chargeEnergy),
             weapon: ship.activeWeapon,
             isCollecting: ship.isCollecting,
-            isBeam: ship.isBeamActive,
             bossActive: Boolean(boss),
             bossName: boss?.bossTitle ?? '',
             bossHp: Math.max(0, Math.round(boss?.health ?? 0)),
             bossMaxHp: boss?.maxHealth ?? 1
           });
+          if (statsDirtyRef.current) {
+            syncStatsSnapshot();
+          }
         }
       }
 
-      // === RENDER 60FPS CANVAS (Zero shadowBlur) ===
+      // === RENDER 60FPS CANVAS (Zero shadowBlur, Zero per-frame shockwave gradient stutter) ===
       if (ctx) {
         ctx.save();
         if (screenShakeRef.current > 0.3) {
@@ -1353,16 +1294,50 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         if (status !== 'title' && status !== 'instructions') {
           const ship = shipRef.current;
 
-          // Two-Hand Beam Gun Visual (scales width with two-hand spread!)
-          if (ship.isBeamActive) {
-            const bw = ship.beamHalfWidth;
+          // Subtle smooth screen pulse on detonation
+          if (blastFlashRef.current > 0.005) {
+            ctx.fillStyle = `rgba(251, 191, 36, ${blastFlashRef.current})`;
+            ctx.fillRect(0, 0, w, h);
+          }
+
+          // Smooth, ultra-fast Multi-Ring Expanding Shockwave Blast Waves
+          for (const sw of shockwavesRef.current) {
+            const a = clamp(sw.alpha, 0, 1);
             ctx.save();
-            ctx.fillStyle = 'rgba(251, 191, 36, 0.17)';
-            ctx.fillRect(ship.x - bw, 0, bw * 2, ship.y - 20);
-            ctx.fillStyle = 'rgba(56, 189, 248, 0.45)';
-            ctx.fillRect(ship.x - bw * 0.52, 0, bw * 1.04, ship.y - 20);
-            ctx.fillStyle = '#fffbeb';
-            ctx.fillRect(ship.x - bw * 0.22, 0, bw * 0.44, ship.y - 20);
+
+            // Soft translucent trailing aura band (pure stroke, zero heavy gradient allocation)
+            ctx.globalAlpha = a * 0.22;
+            ctx.strokeStyle = sw.color;
+            ctx.lineWidth = 34;
+            ctx.beginPath();
+            ctx.arc(sw.x, sw.y, Math.max(4, sw.radius - 14), 0, Math.PI * 2);
+            ctx.stroke();
+
+            // Main blazing wave front
+            ctx.globalAlpha = a * 0.92;
+            ctx.strokeStyle = sw.color;
+            ctx.lineWidth = 7;
+            ctx.beginPath();
+            ctx.arc(sw.x, sw.y, sw.radius, 0, Math.PI * 2);
+            ctx.stroke();
+
+            // Crisp white leading edge
+            ctx.globalAlpha = a;
+            ctx.strokeStyle = '#fffbeb';
+            ctx.lineWidth = 2.5;
+            ctx.beginPath();
+            ctx.arc(sw.x, sw.y, sw.radius + 2, 0, Math.PI * 2);
+            ctx.stroke();
+
+            // Trailing cyan echo ring
+            if (sw.radius > 44) {
+              ctx.globalAlpha = a * 0.55;
+              ctx.strokeStyle = '#38bdf8';
+              ctx.lineWidth = 2.5;
+              ctx.beginPath();
+              ctx.arc(sw.x, sw.y, sw.radius - 32, 0, Math.PI * 2);
+              ctx.stroke();
+            }
             ctx.restore();
           }
 
@@ -1370,16 +1345,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           for (const p of projectilesRef.current) {
             ctx.fillStyle = p.color;
             ctx.beginPath();
-            if (p.kind === 'plasma' || p.kind === 'spread') {
+            if (p.kind === 'plasma') {
               ctx.roundRect(p.x - p.radius * 0.55, p.y - p.radius * 2.2, p.radius * 1.1, p.radius * 4.4, 3);
-              ctx.fill();
-            } else if (p.kind === 'pulse') {
-              ctx.fillStyle = 'rgba(251, 191, 36, 0.28)';
-              ctx.arc(p.x, p.y, p.radius * 1.45, 0, Math.PI * 2);
-              ctx.fill();
-              ctx.beginPath();
-              ctx.fillStyle = '#fef3c7';
-              ctx.arc(p.x, p.y, p.radius * 0.72, 0, Math.PI * 2);
               ctx.fill();
             } else {
               ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
@@ -1450,39 +1417,51 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           const tilt = clamp(ship.vx * 0.0005, -0.22, 0.22);
           ctx.rotate(tilt);
 
-          // Open Palm Energy Collection Vortex + Protective Veil
+          // Open Palm Energy Collection Vortex (10 inward-converging plasma streaks + pulsing ring)
           if (ship.isCollecting) {
+            const phase = collectAnimPhaseRef.current;
+            const pulse = 44 + Math.sin(phase * 2.2) * 4;
+            const chargedColor = ship.chargeEnergy >= 90 ? '#fbbf24' : '#fb7185';
+
             ctx.beginPath();
-            ctx.arc(0, 0, 42, 0, Math.PI * 2);
-            ctx.fillStyle = 'rgba(251, 113, 133, 0.11)';
+            ctx.arc(0, 0, pulse, 0, Math.PI * 2);
+            ctx.fillStyle = ship.chargeEnergy >= 90 ? 'rgba(251, 191, 36, 0.14)' : 'rgba(251, 113, 133, 0.12)';
             ctx.fill();
-            ctx.lineWidth = 2;
-            ctx.strokeStyle = ship.chargeEnergy >= 60 ? '#fbbf24' : '#fb7185';
+            ctx.lineWidth = 2.2;
+            ctx.strokeStyle = chargedColor;
             ctx.stroke();
 
-            // 6 inward-streaming energy orbs illustrating "collect with open hand"
-            const phase = collectAnimPhaseRef.current;
-            for (let k = 0; k < 6; k++) {
-              const ang = (k / 6) * Math.PI * 2 + phase * 0.65;
-              const t = (phase + k * 0.17) % 1;
-              const r = (1 - t) * 58 + 14;
-              ctx.fillStyle = ship.chargeEnergy >= 60 ? '#fbbf24' : '#fda4af';
+            ctx.lineCap = 'round';
+            for (let k = 0; k < 10; k++) {
+              const ang = (k / 10) * Math.PI * 2 + phase * 0.55;
+              const t = (phase * 0.75 + k * 0.13) % 1;
+              const rOuter = (1 - t) * 86 + 24;
+              const rInner = Math.max(14, rOuter - 20);
+
+              ctx.strokeStyle = ship.chargeEnergy >= 90 ? '#fde68a' : '#fda4af';
+              ctx.lineWidth = 2;
               ctx.beginPath();
-              ctx.arc(Math.cos(ang) * r, Math.sin(ang) * r, 2.5, 0, Math.PI * 2);
+              ctx.moveTo(Math.cos(ang) * rOuter, Math.sin(ang) * rOuter);
+              ctx.lineTo(Math.cos(ang) * rInner, Math.sin(ang) * rInner);
+              ctx.stroke();
+
+              ctx.fillStyle = chargedColor;
+              ctx.beginPath();
+              ctx.arc(Math.cos(ang) * rInner, Math.sin(ang) * rInner, 2.4, 0, Math.PI * 2);
               ctx.fill();
             }
           }
 
-          // Charge Progress Ring around ship (shows ready-to-blast Closed Fist energy)
-          if (ship.chargeEnergy >= 22) {
+          // Charge Progress Ring around ship
+          if (ship.chargeEnergy >= 35) {
             ctx.beginPath();
-            ctx.arc(0, 0, 34, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (ship.chargeEnergy / 100));
-            ctx.strokeStyle = ship.chargeEnergy >= 60 ? '#fbbf24' : 'rgba(251, 113, 133, 0.75)';
-            ctx.lineWidth = ship.chargeEnergy >= 95 ? 3 : 2;
+            ctx.arc(0, 0, 35, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (ship.chargeEnergy / 100));
+            ctx.strokeStyle = ship.chargeEnergy >= 90 ? '#fbbf24' : 'rgba(251, 113, 133, 0.8)';
+            ctx.lineWidth = ship.chargeEnergy >= 90 ? 3.2 : 2;
             ctx.stroke();
           }
 
-          // Twin Wing Cannons (both fire together!)
+          // Twin Wing Cannons
           ctx.fillStyle = '#38bdf8';
           ctx.fillRect(-19.5, -16 + ship.leftRecoil * 5, 5, 16);
           ctx.fillRect(14.5, -16 + ship.rightRecoil * 5, 5, 16);
@@ -1517,6 +1496,16 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           ctx.ellipse(0, -4, 4.5, 9, 0, 0, Math.PI * 2);
           ctx.fill();
           ctx.restore();
+
+          // Un-rotated ready prompt right above ship when collecting at high charge
+          if (ship.isCollecting && ship.chargeEnergy >= 90) {
+            ctx.save();
+            ctx.font = '700 11px "JetBrains Mono", monospace';
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#fbbf24';
+            ctx.fillText('100% · CLOSE FIST!', ship.x, ship.y - 52);
+            ctx.restore();
+          }
 
           // Particles
           for (const pt of particlesRef.current) {
@@ -1564,18 +1553,25 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     <div
       className="relative w-full h-full select-none overflow-hidden touch-none"
       onPointerMove={e => {
+        if (gameStatusRef.current !== 'playing') return;
         pointerRef.current.x = e.clientX;
         pointerRef.current.y = e.clientY;
-        pointerRef.current.active = true;
+        if (performance.now() - lastHandSeenMsRef.current > 900) {
+          pointerRef.current.active = true;
+        }
         if (e.pointerType === 'touch') {
+          pointerRef.current.active = true;
           pointerRef.current.firing = true;
         }
       }}
       onPointerDown={e => {
         ensureAudioInit();
+        if (gameStatusRef.current !== 'playing') return;
         pointerRef.current.x = e.clientX;
         pointerRef.current.y = e.clientY;
-        pointerRef.current.active = true;
+        if (e.pointerType === 'touch' || performance.now() - lastHandSeenMsRef.current > 900) {
+          pointerRef.current.active = true;
+        }
         if (e.button === 2) {
           pointerRef.current.collecting = true;
         } else {
@@ -1654,14 +1650,20 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       {/* === ACTIVE GAMEPLAY HUD === */}
       {(gameStatus === 'playing' || gameStatus === 'paused') && (
         <>
-          <div className="fixed top-3.5 left-3.5 z-10 pointer-events-none space-y-2 max-w-[230px] sm:max-w-[270px]">
-            <div className="flex items-baseline gap-2.5 font-mono tabular-nums">
-              <span className="text-xl sm:text-2xl font-bold text-white tracking-tight">
-                {stats.score.toLocaleString()}
-              </span>
-              <span className="text-xs text-slate-400">
-                {controlMode === 'laptop' ? `Ch.${stats.chapter} · W${stats.wave}` : `Wave ${stats.wave}`}
-              </span>
+          <div className="fixed top-3.5 left-3.5 z-10 pointer-events-none space-y-2 max-w-[240px] sm:max-w-[280px]">
+            <div className="space-y-0.5">
+              <div className="flex items-baseline gap-2.5 font-mono tabular-nums">
+                <span className="text-xl sm:text-2xl font-bold text-white tracking-tight">
+                  {stats.score.toLocaleString()}
+                </span>
+                <span className="text-xs text-slate-400">
+                  Ch.{stats.chapter}/{activeChapter.totalChapters} · Wave {stats.wave}
+                  {stats.wave <= CAMPAIGN_TOTAL_WAVES ? `/${CAMPAIGN_TOTAL_WAVES}` : ''}
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-400 truncate">
+                {activeChapter.title}
+              </div>
             </div>
 
             <div className="space-y-1.5">
@@ -1681,26 +1683,26 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 </div>
               </div>
 
-              {/* Collected Energy / Nova / Beam Bar */}
+              {/* Collected Hyper-Bomb Energy Bar */}
               <div className="space-y-0.5">
                 <div className="flex items-center justify-between text-[11px] text-slate-300 font-mono tabular-nums">
                   <span>
-                    {hudState.isBeam
-                      ? '2-Hand Beam Firing'
-                      : hudState.charge >= 60
-                        ? 'Charge · Fist to Blast!'
-                        : hudState.isCollecting
-                          ? 'Collecting Energy...'
-                          : 'Energy Charge'}
+                    {hudState.charge >= 90
+                      ? 'Hyper-Bomb · Fist to BOOM!'
+                      : hudState.isCollecting
+                        ? 'Collecting Energy...'
+                        : hudState.charge >= 35
+                          ? 'Wave Ready (Fist)'
+                          : 'Hyper-Bomb Charge'}
                   </span>
-                  <span className={hudState.charge >= 60 ? 'text-amber-300 font-semibold' : ''}>
+                  <span className={hudState.charge >= 90 ? 'text-amber-300 font-semibold' : ''}>
                     {hudState.charge}%
                   </span>
                 </div>
                 <div className="w-40 sm:w-48 h-1.5 rounded-full bg-slate-900/90 overflow-hidden">
                   <div
                     className={`h-full transition-all duration-100 ${
-                      hudState.charge >= 60
+                      hudState.charge >= 90
                         ? 'bg-amber-400'
                         : hudState.isCollecting
                           ? 'bg-rose-400'
@@ -1726,132 +1728,99 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             </div>
           )}
 
-          {/* Story Transmission Banner (Laptop Campaign) */}
+          {/* Story Transmission Banner */}
           {activeTransmission && !hudState.bossActive && (
             <div className="fixed top-14 left-1/2 -translate-x-1/2 z-10 pointer-events-none w-[92%] max-w-lg animate-slide-down">
               <div className="rounded-xl bg-slate-950/82 backdrop-blur-md border border-white/10 px-4 py-3 shadow-xl">
                 <div className="flex items-center justify-between gap-3 text-xs text-slate-400 mb-1">
                   <span className="font-semibold text-sky-300">
-                    Chapter {activeTransmission.chapter} · {activeTransmission.title}
+                    Chapter {activeTransmission.chapter}/{activeTransmission.totalChapters} · {activeTransmission.title}
                   </span>
                   <span>{activeTransmission.commander}</span>
                 </div>
-                <p className="text-xs sm:text-sm text-slate-200 leading-snug">{activeTransmission.briefing}</p>
+                <p className="text-xs sm:text-sm text-slate-200 leading-snug">
+                  {activeTransmission.briefing}
+                </p>
               </div>
             </div>
           )}
 
           {/* Bottom-Left Quiet Active Gesture Status */}
           <div className="fixed bottom-3.5 left-3.5 z-10 pointer-events-none text-xs text-slate-300/90 font-mono">
-            {controlMode === 'laptop' && handHud.handCount === 2 ? (
-              <span>
-                2 Hands Active ·{' '}
-                <span className="text-amber-300 font-semibold">
-                  {handHud.twoHandBeamActive ? '2-Hand Beam Gun' : handHud.bothFist ? 'Dual Fist Supernova' : WEAPON_LABELS[hudState.weapon]}
-                </span>
-              </span>
-            ) : (
-              <span>
-                {controlMode === 'phone' ? '1-Hand Lock' : '1-Hand'} · {GESTURE_NAMES[handHud.primaryGesture]} ·{' '}
-                <span className="text-sky-300 font-semibold">{WEAPON_LABELS[hudState.weapon]}</span>
-                {controlMode === 'phone' && handHud.ignoredCount > 0 ? ' · Extra hand ignored' : ''}
-              </span>
-            )}
+            <span>
+              1-Hand Lock · {GESTURE_NAMES[handHud.primaryGesture]} ·{' '}
+              <span className="text-sky-300 font-semibold">{WEAPON_LABELS[hudState.weapon]}</span>
+              {handHud.ignoredCount > 0 ? ' · 2nd hand ignored' : ''}
+            </span>
           </div>
         </>
       )}
 
-      {/* === TITLE MENU OVERLAY === */}
+      {/* === TITLE MENU OVERLAY (Unified Phone & Laptop 1-Hand Edition) === */}
       {gameStatus === 'title' && (
         <div className="fixed inset-0 z-10 flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
           <div className="w-full max-w-xl rounded-2xl bg-slate-950/88 backdrop-blur-xl border border-white/10 p-5 sm:p-7 shadow-2xl space-y-5 animate-fade-in my-auto">
             <div className="text-center space-y-1.5">
               <p className="text-xs font-medium text-sky-400">
-                {controlMode === 'laptop'
-                  ? 'Operation: Aegis Horizon · 5-Chapter Story & 2-Hand Beam Gun'
-                  : 'Exhibition & Phone Edition · Sticky 1-Hand Lock'}
+                Operation: Aegis Horizon · 5-Chapter Story · 1-Hand Lock
               </p>
               <h1 className="font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
                 Gesture Defender
               </h1>
               <p className="text-xs sm:text-sm text-slate-400 max-w-md mx-auto">
-                {controlMode === 'laptop'
-                  ? 'Fire both cannons effortlessly with one hand, collect energy with Open Palm, blast with Closed Fist, and raise both hands for the Beam Gun.'
-                  : 'Angle-proof standing controls for phones & exhibitions. Locks strictly onto one active hand and ignores extra hands in frame.'}
+                One seamless single-hand experience for laptop and mobile. Locks onto your active hand and ignores bystanders or split-second glitches.
               </p>
             </div>
 
-            {/* Mode Selector */}
-            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-900/95 border border-white/10">
-              <button
-                type="button"
-                id="btn_mode_laptop"
-                onClick={() => setControlMode('laptop')}
-                className={`h-11 px-3 rounded-lg text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
-                  controlMode === 'laptop'
-                    ? 'bg-sky-500 text-slate-950'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                <Laptop className="w-4 h-4 shrink-0" />
-                <span>Laptop · 2-Hand Beam</span>
-              </button>
-              <button
-                type="button"
-                id="btn_mode_phone"
-                onClick={() => setControlMode('phone')}
-                className={`h-11 px-3 rounded-lg text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
-                  controlMode === 'phone'
-                    ? 'bg-sky-500 text-slate-950'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                <Smartphone className="w-4 h-4 shrink-0" />
-                <span>Phone · 1-Hand Lock</span>
-              </button>
-            </div>
-
-            {/* Clear Unified Gesture Reference */}
+            {/* Unified 1-Hand Gesture Reference */}
             <div className="divide-y divide-white/8 border-y border-white/10 text-left text-xs sm:text-sm">
-              <div className="py-2 flex items-center justify-between gap-4">
-                <span className="font-semibold text-sky-300">Index Slightly Up</span>
+              <div className="py-2.5 flex items-center justify-between gap-4">
+                <span className="font-semibold text-sky-300">Index Up / Finger Gun</span>
                 <span className="text-slate-400 text-right">
-                  Move ship &amp; fire BOTH twin cannons (Down = dodge)
+                  Steer ship &amp; fire BOTH twin cannons
                 </span>
               </div>
-              <div className="py-2 flex items-center justify-between gap-4">
-                <span className="font-semibold text-emerald-300">2-Finger Peace (Up)</span>
+              <div className="py-2.5 flex items-center justify-between gap-4">
+                <span className="font-semibold text-slate-200">Index Down</span>
                 <span className="text-slate-400 text-right">
-                  Move ship &amp; fire 3-Way Spread Shot
+                  Agile dodge without firing
                 </span>
               </div>
-              <div className="py-2 flex items-center justify-between gap-4">
+              <div className="py-2.5 flex items-center justify-between gap-4">
                 <span className="font-semibold text-rose-300">Open Palm → Closed Fist</span>
                 <span className="text-slate-400 text-right">
-                  Collect energy with Open Palm, then close fist to blast
+                  Collect energy, then snap fist closed for instant BOOM wave
                 </span>
               </div>
-              {controlMode === 'laptop' ? (
-                <div className="py-2 flex items-center justify-between gap-4">
-                  <span className="font-semibold text-amber-300">Raise Both Hands</span>
-                  <span className="text-slate-400 text-right">
-                    Fire Two-Hand Beam Gun (spread hands to widen beam)
-                  </span>
-                </div>
-              ) : (
-                <div className="py-2 flex items-center justify-between gap-4">
-                  <span className="font-semibold text-amber-300">Exhibition 1-Hand Lock</span>
-                  <span className="text-slate-400 text-right">
-                    Stays locked on 1 hand · Extra hands auto-ignored
-                  </span>
-                </div>
-              )}
+              <div className="py-2.5 flex items-center justify-between gap-4">
+                <span className="font-semibold text-amber-300">1-Hand Lock &amp; Glitch Filter</span>
+                <span className="text-slate-400 text-right">
+                  Extra hands &amp; split-second glitches auto-ignored
+                </span>
+              </div>
             </div>
 
-            {/* Difficulty & Best Score */}
-            <div className="flex items-center justify-between gap-4">
-              <div className="text-xs text-slate-400 font-mono tabular-nums">
-                Best {stats.highScore.toLocaleString()}
+            {/* Hand Sensitivity & Difficulty */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-slate-400">Speed</span>
+                <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-900/90 border border-white/10">
+                  {(['normal', 'high', 'turbo'] as const).map(level => (
+                    <button
+                      key={level}
+                      type="button"
+                      id={`btn_sens_${level}`}
+                      onClick={() => setSensitivity(level)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-semibold capitalize transition-colors cursor-pointer whitespace-nowrap ${
+                        sensitivity === level
+                          ? 'bg-emerald-500 text-slate-950'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {level}
+                    </button>
+                  ))}
+                </div>
               </div>
               <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-900/90 border border-white/10">
                 {(['easy', 'normal', 'hard'] as const).map(diff => (
@@ -1860,7 +1829,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                     type="button"
                     id={`btn_diff_${diff}`}
                     onClick={() => setDifficulty(diff)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold capitalize transition-colors cursor-pointer whitespace-nowrap ${
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold capitalize transition-colors cursor-pointer whitespace-nowrap ${
                       difficulty === diff
                         ? 'bg-sky-500 text-slate-950'
                         : 'text-slate-300 hover:text-white'
@@ -1882,9 +1851,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               >
                 {gestureLaunchProgress > 0.05
                   ? `Launching (${Math.round(gestureLaunchProgress * 100)}%)`
-                  : controlMode === 'laptop'
-                    ? 'Start Campaign'
-                    : 'Start Solo Run'}
+                  : 'Start Campaign'}
               </button>
               <button
                 type="button"
@@ -1904,10 +1871,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               <span>
                 {cameraEnabled
                   ? handHud.handCount > 0
-                    ? controlMode === 'laptop'
-                      ? `Camera locked · ${handHud.handCount} hand${handHud.handCount > 1 ? 's' : ''} ready · Hold Index Up or Open Palm to start`
-                      : `1-Hand Lock active · ${GESTURE_NAMES[handHud.primaryGesture]}${handHud.ignoredCount > 0 ? ' (2nd hand ignored)' : ''}`
-                    : 'Background camera active · Hold Index Up or Open Palm to launch hands-free'
+                    ? `1-Hand Lock active · ${GESTURE_NAMES[handHud.primaryGesture]}${handHud.ignoredCount > 0 ? ' (2nd hand ignored)' : ''} · Hold Index Up or Open Palm to start`
+                    : 'Background camera active · Hold Index Up or Open Palm to launch'
                   : statusMessage || 'Camera paused · Touch, mouse & keyboard ready'}
               </span>
               {!cameraEnabled && trackingStatus !== 'loading' && (
@@ -1936,37 +1901,33 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             <div className="space-y-1">
               <h2 className="font-display text-2xl font-bold text-white">How to Play</h2>
               <p className="text-xs sm:text-sm text-slate-400">
-                Your camera tracks silently in the background. Toggle the top-right Eye icon anytime to inspect hand lock.
+                Your camera tracks silently in the background on both phone and laptop. Toggle the top-right Eye icon anytime to inspect your 1-Hand lock.
               </p>
             </div>
 
             <div className="space-y-3.5 text-xs sm:text-sm text-slate-300 leading-relaxed">
               <div>
-                <h3 className="font-semibold text-white mb-1">Index Slightly Up &amp; Down</h3>
+                <h3 className="font-semibold text-white mb-1">Index Up / Finger Gun &amp; Index Down</h3>
                 <p className="text-slate-400">
-                  Tilt your index finger slightly upward so laptop and phone cameras see it clearly—this steers your ship and fires both twin cannons automatically. Point your finger downward to dodge without shooting.
+                  Lift your index finger slightly upward (or hold a Finger Gun) to steer your ship and fire both twin cannons smoothly. Point your index finger downward to weave and dodge without firing.
                 </p>
               </div>
               <div className="border-t border-white/10 pt-3">
-                <h3 className="font-semibold text-white mb-1">Open Palm Collect → Closed Fist Blast</h3>
+                <h3 className="font-semibold text-white mb-1">Open Palm Collect → Instant Closed Fist BOOM</h3>
                 <p className="text-slate-400">
-                  Hold an Open Palm to pull in glowing energy and fill your Nova ring (while blocking stray shots). Snap into a Closed Fist to unleash a Concussion Shot (25%+) or a full-screen Hyper-Nova Blast (60–100%).
+                  Hold an Open Palm to pull energy into your core and absorb stray enemy shots. Snap your hand into a Closed Fist at any time (35%+ charge, or 100% for full-screen mega blast) for an instant expanding shockwave.
                 </p>
               </div>
               <div className="border-t border-white/10 pt-3">
-                <h3 className="font-semibold text-white mb-1">
-                  {controlMode === 'laptop' ? 'Two-Hand Beam Gun (Laptop Mode)' : 'Exhibition 1-Hand Lock (Phone Mode)'}
-                </h3>
+                <h3 className="font-semibold text-white mb-1">1-Hand Lock &amp; Glitch Filter</h3>
                 <p className="text-slate-400">
-                  {controlMode === 'laptop'
-                    ? 'Raise both hands together to fire the piercing Two-Hand Beam Gun. Bring hands closer together to focus higher boss DPS, or spread them wider to sweep enemy waves!'
-                    : 'Phone Mode locks strictly onto your primary hand even while standing in a crowd—extra hands or passersby are automatically ignored.'}
+                  The tracker stays locked on one active hand and ignores bystanders or extra hands. Split-second accidental finger twitches are filtered out, while snapping from Open Palm to Closed Fist triggers immediately.
                 </p>
               </div>
               <div className="border-t border-white/10 pt-3">
                 <h3 className="font-semibold text-white mb-1">Mouse, Touch &amp; Keyboard Fallback</h3>
                 <p className="text-slate-400">
-                  Move with Mouse/Touch/WASD, fire with Click/Space, Q for 3-Way Spread, hold Shift/Right-Click to collect energy, press E (or release Right-Click) to blast, and hold B for Beam Gun.
+                  Move with Mouse/Touch/WASD, fire with Click/Space, hold Shift or Right-Click to collect energy, and press E (or release Right-Click) to detonate your Hyper-Bomb wave.
                 </p>
               </div>
             </div>
@@ -1998,8 +1959,28 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             <div className="space-y-1">
               <h2 className="font-display text-2xl font-bold text-white">Game Paused</h2>
               <p className="text-xs sm:text-sm text-slate-400 font-mono tabular-nums">
-                Score {stats.score.toLocaleString()} · {controlMode === 'laptop' ? `Ch.${stats.chapter} · ${activeChapter.title}` : `Wave ${stats.wave}`}
+                Score {stats.score.toLocaleString()} · Ch.{stats.chapter}/{activeChapter.totalChapters} · {activeChapter.title}
               </p>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 text-left">
+              <span className="text-xs text-slate-400">Hand Speed</span>
+              <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-900/90 border border-white/10">
+                {(['normal', 'high', 'turbo'] as const).map(level => (
+                  <button
+                    key={level}
+                    type="button"
+                    onClick={() => setSensitivity(level)}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold capitalize transition-colors cursor-pointer whitespace-nowrap ${
+                      sensitivity === level
+                        ? 'bg-emerald-500 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {level}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="flex flex-col gap-2.5">
@@ -2055,8 +2036,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 <div className="text-lg font-semibold text-emerald-400">{stats.enemiesDefeated}</div>
               </div>
               <div>
-                <div className="text-xs font-sans text-slate-400">Mission Time</div>
-                <div className="text-lg font-semibold text-slate-200">{formatTime(stats.elapsedTime)}</div>
+                <div className="text-xs font-sans text-slate-400">Hyper-Bombs</div>
+                <div className="text-lg font-semibold text-amber-300">{stats.bombsDetonated}</div>
               </div>
             </div>
 
@@ -2088,9 +2069,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               {isNewHighScore && <div className="text-xs font-semibold text-amber-400">New High Score</div>}
               <h2 className="font-display text-3xl font-bold text-white">Shield Depleted</h2>
               <p className="text-sm text-slate-400">
-                {controlMode === 'laptop'
-                  ? `Fallen in Chapter ${stats.chapter}: ${activeChapter.title} (Wave ${stats.wave}).`
-                  : `Your starfighter went down in Wave ${stats.wave}.`}
+                Fallen in Chapter {stats.chapter}: {activeChapter.title} (Wave {stats.wave}).
               </p>
             </div>
 

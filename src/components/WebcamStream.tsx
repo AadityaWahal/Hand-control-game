@@ -1,12 +1,11 @@
 import React, { useEffect, useRef } from 'react';
-import { ControlMode, GestureType, HandTrackingFrame, TrackedHand } from '../types';
+import { GestureType, HandTrackingFrame, TrackedHand } from '../types';
 import { X } from 'lucide-react';
 
 interface WebcamStreamProps {
   videoRef: React.RefObject<HTMLVideoElement | null>;
   trackingResultRef: React.MutableRefObject<HandTrackingFrame | null>;
   cameraEnabled: boolean;
-  controlMode: ControlMode;
   onClose: () => void;
 }
 
@@ -20,26 +19,22 @@ const FINGER_CHAINS = [
 
 const SHORT_GESTURE: Record<GestureType, string> = {
   [GestureType.NONE]: 'IDLE',
-  [GestureType.INDEX_UP]: 'UP-FIRE',
-  [GestureType.INDEX_DOWN]: 'DOWN',
-  [GestureType.PEACE_SIGN]: 'SPREAD',
+  [GestureType.INDEX_UP]: 'FIRE',
+  [GestureType.INDEX_DOWN]: 'DODGE',
   [GestureType.OPEN_PALM]: 'COLLECT',
-  [GestureType.CLOSED_FIST]: 'BLAST'
+  [GestureType.CLOSED_FIST]: 'BOOM'
 };
 
-function getGestureColor(gesture: GestureType, beamActive: boolean): string {
-  if (beamActive) return '#fbbf24';
+function getGestureColor(gesture: GestureType): string {
   switch (gesture) {
     case GestureType.INDEX_UP:
       return '#38bdf8';
-    case GestureType.PEACE_SIGN:
-      return '#34d399';
     case GestureType.OPEN_PALM:
       return '#fb7185';
     case GestureType.CLOSED_FIST:
       return '#f59e0b';
     case GestureType.INDEX_DOWN:
-      return '#cbd5e1';
+      return '#e2e8f0';
     default:
       return '#94a3b8';
   }
@@ -58,7 +53,7 @@ function drawHandOverlay(
   if (!lm || lm.length < 21) return;
 
   ctx.save();
-  ctx.globalAlpha = dimmed ? 0.32 : 0.92;
+  ctx.globalAlpha = dimmed ? 0.3 : 0.92;
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
   ctx.strokeStyle = color;
@@ -105,7 +100,6 @@ export const WebcamStream: React.FC<WebcamStreamProps> = ({
   videoRef,
   trackingResultRef,
   cameraEnabled,
-  controlMode,
   onClose
 }) => {
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -139,41 +133,16 @@ export const WebcamStream: React.FC<WebcamStreamProps> = ({
           drawHandOverlay(ctx, ignored, canvas.width, canvas.height, 'IGN', '#94a3b8', true);
         }
 
-        if (frame.mode === 'phone') {
-          if (frame.primaryHand) {
-            drawHandOverlay(
-              ctx,
-              frame.primaryHand,
-              canvas.width,
-              canvas.height,
-              '1P',
-              getGestureColor(frame.primaryHand.gesture, false),
-              false
-            );
-          }
-        } else {
-          if (frame.leftHand) {
-            drawHandOverlay(
-              ctx,
-              frame.leftHand,
-              canvas.width,
-              canvas.height,
-              frame.twoHandBeamActive ? 'BM' : 'L',
-              getGestureColor(frame.leftHand.gesture, frame.twoHandBeamActive),
-              false
-            );
-          }
-          if (frame.rightHand) {
-            drawHandOverlay(
-              ctx,
-              frame.rightHand,
-              canvas.width,
-              canvas.height,
-              frame.twoHandBeamActive ? 'BM' : 'R',
-              getGestureColor(frame.rightHand.gesture, frame.twoHandBeamActive),
-              false
-            );
-          }
+        if (frame.primaryHand) {
+          drawHandOverlay(
+            ctx,
+            frame.primaryHand,
+            canvas.width,
+            canvas.height,
+            '1P',
+            getGestureColor(frame.primaryHand.gesture),
+            false
+          );
         }
       }
     };
@@ -191,7 +160,7 @@ export const WebcamStream: React.FC<WebcamStreamProps> = ({
       <canvas ref={overlayCanvasRef} className="w-full h-full block object-cover" />
       <div className="absolute inset-x-0 top-0 flex items-center justify-between px-2.5 py-1.5 bg-gradient-to-b from-black/80 to-transparent">
         <span className="text-[11px] font-medium text-slate-200 whitespace-nowrap">
-          {controlMode === 'laptop' ? '2-Hand Beam Preview' : '1-Hand Lock Preview'}
+          1-Hand Lock Preview
         </span>
         <button
           type="button"
