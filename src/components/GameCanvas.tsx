@@ -1,40 +1,47 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import {
+  ControlMode,
   Difficulty,
   Enemy,
   FloatingText,
   GameStats,
   GameStatus,
   GestureType,
+  HandHudSummary,
+  HandTrackingFrame,
   Particle,
   Projectile,
   SpaceShipState,
-  TrackingResult,
-  TrackingStatus
+  StoryChapter,
+  TrackingStatus,
+  WeaponMode
 } from '../types';
-import { getDistance2D, lerp } from '../gestureLogic';
+import { STORY_CHAPTERS, getChapterForWave } from '../storyData';
+import { clamp, lerp } from '../gestureLogic';
 import {
   Camera,
   CameraOff,
   Eye,
   EyeOff,
+  Laptop,
   Maximize2,
   Minimize2,
   Pause,
   Play,
   RotateCcw,
+  Smartphone,
   Volume2,
-  VolumeX,
-  Hand
+  VolumeX
 } from 'lucide-react';
 
 interface GameCanvasProps {
-  trackingResultRef: React.MutableRefObject<TrackingResult | null>;
+  trackingResultRef: React.MutableRefObject<HandTrackingFrame | null>;
   trackingStatus: TrackingStatus;
   statusMessage: string;
   cameraEnabled: boolean;
-  handDetected: boolean;
-  detectedGesture: GestureType;
+  handHud: HandHudSummary;
+  controlMode: ControlMode;
+  setControlMode: (mode: ControlMode) => void;
   gameStatus: GameStatus;
   setGameStatus: (status: GameStatus) => void;
   difficulty: Difficulty;
@@ -51,31 +58,47 @@ interface Star {
   speed: number;
   size: number;
   alpha: number;
-  layer: number;
 }
 
-const GESTURE_LABELS: Record<GestureType, { name: string; action: string }> = {
-  [GestureType.NONE]: { name: 'Standby', action: 'Show hand' },
-  [GestureType.INDEX_POINTING]: { name: 'Pointer', action: 'Piloting' },
-  [GestureType.FINGER_GUN]: { name: 'Finger Gun', action: 'Firing' },
-  [GestureType.OPEN_PALM]: { name: 'Open Palm', action: 'Charging' },
-  [GestureType.CLOSED_FIST]: { name: 'Closed Fist', action: 'Detonate' }
+const GESTURE_NAMES: Record<GestureType, string> = {
+  [GestureType.NONE]: 'Standby',
+  [GestureType.INDEX_UP]: 'Index Up',
+  [GestureType.INDEX_DOWN]: 'Index Down',
+  [GestureType.PEACE_SIGN]: '2-Finger Peace',
+  [GestureType.OPEN_PALM]: 'Open Palm',
+  [GestureType.CLOSED_FIST]: 'Closed Fist'
 };
 
-function readHighScore(): number {
+const WEAPON_LABELS: Record<WeaponMode, string> = {
+  twin: 'Twin Cannons',
+  spread: '3-Way Spread',
+  collecting: 'Collecting Energy',
+  nova: 'Nova Blast',
+  beam: '2-Hand Beam Gun',
+  dodge: 'Agile Dodge',
+  standby: 'Ready'
+};
+
+const MAX_PARTICLES = 55;
+const MAX_PROJECTILES = 85;
+const STAR_COUNT = 44;
+
+function readHighScore(mode: ControlMode): number {
   try {
-    const saved = localStorage.getItem('gestureDefenderHighScore');
+    const key = mode === 'laptop' ? 'gestureDefenderHighScoreLaptop' : 'gestureDefenderHighScorePhone';
+    const saved = localStorage.getItem(key);
     return saved ? Math.max(0, parseInt(saved, 10) || 0) : 0;
   } catch {
     return 0;
   }
 }
 
-function saveHighScore(val: number) {
+function saveHighScore(mode: ControlMode, val: number) {
   try {
-    localStorage.setItem('gestureDefenderHighScore', String(val));
+    const key = mode === 'laptop' ? 'gestureDefenderHighScoreLaptop' : 'gestureDefenderHighScorePhone';
+    localStorage.setItem(key, String(val));
   } catch {
-    // Ignore storage quota / sandbox restrictions
+    // Ignore storage restrictions
   }
 }
 
@@ -90,8 +113,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   trackingStatus,
   statusMessage,
   cameraEnabled,
-  handDetected,
-  detectedGesture,
+  handHud,
+  controlMode,
+  setControlMode,
   gameStatus,
   setGameStatus,
   difficulty,
@@ -109,34 +133,56 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const [isNewHighScore, setIsNewHighScore] = useState<boolean>(false);
   const [gestureLaunchProgress, setGestureLaunchProgress] = useState<number>(0);
 
-  // Synced HUD state (only updated when discrete HUD numbers change)
   const [stats, setStats] = useState<GameStats>(() => ({
     score: 0,
-    highScore: readHighScore(),
+    highScore: readHighScore(controlMode),
     wave: 1,
+    chapter: 1,
     enemiesDefeated: 0,
-    bombsDetonated: 0,
-    projectilesFired: 0,
+    superKills: 0,
     elapsedTime: 0
   }));
 
-  const [playerShield, setPlayerShield] = useState<number>(100);
-  const [chargeProgress, setChargeProgress] = useState<number>(0);
-  const [bossHud, setBossHud] = useState<{ active: boolean; hp: number; maxHp: number }>({
-    active: false,
-    hp: 0,
-    maxHp: 1
+  const [hudState, setHudState] = useState<{
+    shield: number;
+    charge: number;
+    weapon: WeaponMode;
+    isCollecting: boolean;
+    isBeam: boolean;
+    bossActive: boolean;
+    bossName: string;
+    bossHp: number;
+    bossMaxHp: number;
+  }>({
+    shield: 100,
+    charge: 40,
+    weapon: 'standby',
+    isCollecting: false,
+    isBeam: false,
+    bossActive: false,
+    bossName: '',
+    bossHp: 0,
+    bossMaxHp: 1
   });
 
-  // Mutable simulation refs so the 60fps loop never suffers from stale closures
+  const [activeTransmission, setActiveTransmission] = useState<StoryChapter | null>(null);
+  const transmissionTimerRef = useRef<number | null>(null);
+
   const gameStatusRef = useRef<GameStatus>(gameStatus);
+  const controlModeRef = useRef<ControlMode>(controlMode);
   const difficultyRef = useRef<Difficulty>(difficulty);
   const soundEnabledRef = useRef<boolean>(soundEnabled);
-  const cameraEnabledRef = useRef<boolean>(cameraEnabled);
+  const endlessAfterVictoryRef = useRef<boolean>(false);
 
   useEffect(() => {
     gameStatusRef.current = gameStatus;
   }, [gameStatus]);
+
+  useEffect(() => {
+    controlModeRef.current = controlMode;
+    highScoreRef.current = readHighScore(controlMode);
+    setStats(prev => ({ ...prev, highScore: highScoreRef.current }));
+  }, [controlMode]);
 
   useEffect(() => {
     difficultyRef.current = difficulty;
@@ -146,41 +192,41 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     soundEnabledRef.current = soundEnabled;
   }, [soundEnabled]);
 
-  useEffect(() => {
-    cameraEnabledRef.current = cameraEnabled;
-  }, [cameraEnabled]);
-
   const viewportRef = useRef<{ width: number; height: number }>({
     width: typeof window !== 'undefined' ? window.innerWidth : 1280,
     height: typeof window !== 'undefined' ? window.innerHeight : 720
   });
 
-  const pShipRef = useRef<SpaceShipState>({
-    x: viewportRef.current.width / 2,
-    y: viewportRef.current.height * 0.78,
-    targetX: viewportRef.current.width / 2,
-    targetY: viewportRef.current.height * 0.78,
+  const shipRef = useRef<SpaceShipState>({
+    x: viewportRef.current.width * 0.5,
+    y: viewportRef.current.height * 0.8,
+    targetX: viewportRef.current.width * 0.5,
+    targetY: viewportRef.current.height * 0.8,
     vx: 0,
     vy: 0,
     width: 52,
     height: 52,
     shield: 100,
-    chargeProgress: 0,
-    isCharging: false,
+    maxShield: 100,
+    chargeEnergy: 40,
+    isCollecting: false,
+    isBeamActive: false,
+    beamHalfWidth: 24,
+    leftRecoil: 0,
+    rightRecoil: 0,
     hitFlash: 0,
-    aimAngle: -Math.PI / 2
+    activeWeapon: 'standby'
   });
 
   const scoreRef = useRef<number>(0);
-  const highScoreRef = useRef<number>(readHighScore());
+  const highScoreRef = useRef<number>(readHighScore(controlMode));
   const waveRef = useRef<number>(1);
+  const chapterRef = useRef<number>(1);
   const enemiesDefeatedRef = useRef<number>(0);
-  const bombsDetonatedRef = useRef<number>(0);
-  const projectilesFiredRef = useRef<number>(0);
+  const superKillsRef = useRef<number>(0);
   const elapsedTimeRef = useRef<number>(0);
-  const shieldRef = useRef<number>(100);
   const bossActiveRef = useRef<boolean>(false);
-  const nextBossScoreRef = useRef<number>(1800);
+  const spawnedBossChaptersRef = useRef<Set<number>>(new Set());
 
   const projectilesRef = useRef<Projectile[]>([]);
   const enemiesRef = useRef<Enemy[]>([]);
@@ -189,39 +235,60 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const starsRef = useRef<Star[]>([]);
 
   const screenShakeRef = useRef<number>(0);
-  const lastShotTimeRef = useRef<number>(0);
+  const lastPlasmaTimeRef = useRef<number>(0);
+  const lastSpreadTimeRef = useRef<number>(0);
+  const lastFistBlastTimeRef = useRef<number>(0);
+  const lastBeamTickRef = useRef<number>(0);
   const spawnTimerRef = useRef<number>(0);
-  const lastHudChargeSyncRef = useRef<number>(0);
+  const lastHudSyncRef = useRef<number>(0);
+  const uidCounterRef = useRef<number>(0);
+  const collectAnimPhaseRef = useRef<number>(0);
 
-  // Seamless mouse & keyboard fallback inputs when no hand is currently in camera view
   const pointerRef = useRef<{
     x: number;
     y: number;
     active: boolean;
     firing: boolean;
-    charging: boolean;
+    collecting: boolean;
     detonateQueued: boolean;
   }>({
-    x: viewportRef.current.width / 2,
-    y: viewportRef.current.height * 0.78,
+    x: viewportRef.current.width * 0.5,
+    y: viewportRef.current.height * 0.8,
     active: false,
     firing: false,
-    charging: false,
+    collecting: false,
     detonateQueued: false
   });
-
   const keysRef = useRef<Set<string>>(new Set());
+
+  const showTransmission = useCallback((chapter: StoryChapter) => {
+    setActiveTransmission(chapter);
+    if (transmissionTimerRef.current !== null) {
+      window.clearTimeout(transmissionTimerRef.current);
+    }
+    transmissionTimerRef.current = window.setTimeout(() => {
+      setActiveTransmission(null);
+      transmissionTimerRef.current = null;
+    }, 4600);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (transmissionTimerRef.current !== null) {
+        window.clearTimeout(transmissionTimerRef.current);
+      }
+    };
+  }, []);
 
   const ensureAudioInit = useCallback(() => {
     try {
       if (!audioCtxRef.current) {
-        const AudioCtor =
-          window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (AudioCtor) {
-          audioCtxRef.current = new AudioCtor();
-        }
+        const Ctor =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (Ctor) audioCtxRef.current = new Ctor();
       }
-      if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+      if (audioCtxRef.current?.state === 'suspended') {
         audioCtxRef.current.resume().catch(() => {});
       }
     } catch {
@@ -229,175 +296,247 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     }
   }, []);
 
-  const playSynthSound = useCallback(
-    (type: 'laser' | 'hit' | 'charge' | 'detonate' | 'damage' | 'boss' | 'victory') => {
+  const playSound = useCallback(
+    (type: 'plasma' | 'spread' | 'pulse' | 'hit' | 'nova' | 'damage' | 'boss' | 'shield' | 'victory') => {
       if (!soundEnabledRef.current) return;
       try {
         if (!audioCtxRef.current) {
-          const AudioCtor =
-            window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-          if (!AudioCtor) return;
-          audioCtxRef.current = new AudioCtor();
+          const Ctor =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+          if (!Ctor) return;
+          audioCtxRef.current = new Ctor();
         }
         const ctx = audioCtxRef.current;
         if (ctx.state === 'suspended') {
           ctx.resume().catch(() => {});
         }
-
         const now = ctx.currentTime;
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
         osc.connect(gain);
         gain.connect(ctx.destination);
 
-        if (type === 'laser') {
+        if (type === 'plasma') {
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(680, now);
+          osc.frequency.exponentialRampToValueAtTime(210, now + 0.08);
+          gain.gain.setValueAtTime(0.058, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+          osc.start(now);
+          osc.stop(now + 0.08);
+        } else if (type === 'spread') {
           osc.type = 'sawtooth';
           osc.frequency.setValueAtTime(520, now);
-          osc.frequency.exponentialRampToValueAtTime(140, now + 0.11);
-          gain.gain.setValueAtTime(0.08, now);
+          osc.frequency.exponentialRampToValueAtTime(170, now + 0.11);
+          gain.gain.setValueAtTime(0.05, now);
           gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
           osc.start(now);
           osc.stop(now + 0.11);
-        } else if (type === 'hit') {
-          osc.type = 'triangle';
-          osc.frequency.setValueAtTime(180, now);
-          osc.frequency.exponentialRampToValueAtTime(45, now + 0.09);
-          gain.gain.setValueAtTime(0.14, now);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+        } else if (type === 'pulse') {
+          osc.type = 'sawtooth';
+          osc.frequency.setValueAtTime(340, now);
+          osc.frequency.exponentialRampToValueAtTime(95, now + 0.18);
+          gain.gain.setValueAtTime(0.095, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
           osc.start(now);
-          osc.stop(now + 0.09);
-        } else if (type === 'charge') {
-          osc.type = 'sine';
-          osc.frequency.setValueAtTime(340 + pShipRef.current.chargeProgress * 380, now);
-          osc.frequency.exponentialRampToValueAtTime(680 + pShipRef.current.chargeProgress * 420, now + 0.07);
-          gain.gain.setValueAtTime(0.05, now);
+          osc.stop(now + 0.18);
+        } else if (type === 'hit') {
+          osc.type = 'square';
+          osc.frequency.setValueAtTime(200, now);
+          osc.frequency.exponentialRampToValueAtTime(70, now + 0.07);
+          gain.gain.setValueAtTime(0.048, now);
           gain.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
           osc.start(now);
           osc.stop(now + 0.07);
-        } else if (type === 'detonate') {
-          osc.type = 'sawtooth';
-          osc.frequency.setValueAtTime(135, now);
-          osc.frequency.exponentialRampToValueAtTime(22, now + 0.75);
-          gain.gain.setValueAtTime(0.32, now);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.75);
+        } else if (type === 'shield') {
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(520, now);
+          osc.frequency.exponentialRampToValueAtTime(840, now + 0.08);
+          gain.gain.setValueAtTime(0.045, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
           osc.start(now);
-          osc.stop(now + 0.75);
-
-          const sub = ctx.createOscillator();
-          const subGain = ctx.createGain();
-          sub.connect(subGain);
-          subGain.connect(ctx.destination);
-          sub.type = 'square';
-          sub.frequency.setValueAtTime(60, now);
-          sub.frequency.exponentialRampToValueAtTime(14, now + 0.9);
-          subGain.gain.setValueAtTime(0.18, now);
-          subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.9);
-          sub.start(now);
-          sub.stop(now + 0.9);
+          osc.stop(now + 0.08);
+        } else if (type === 'nova') {
+          osc.type = 'sawtooth';
+          osc.frequency.setValueAtTime(165, now);
+          osc.frequency.exponentialRampToValueAtTime(36, now + 0.44);
+          gain.gain.setValueAtTime(0.16, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.44);
+          osc.start(now);
+          osc.stop(now + 0.44);
         } else if (type === 'damage') {
           osc.type = 'sawtooth';
-          osc.frequency.setValueAtTime(190, now);
-          osc.frequency.linearRampToValueAtTime(55, now + 0.28);
-          gain.gain.setValueAtTime(0.24, now);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+          osc.frequency.setValueAtTime(140, now);
+          osc.frequency.linearRampToValueAtTime(60, now + 0.16);
+          gain.gain.setValueAtTime(0.11, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
           osc.start(now);
-          osc.stop(now + 0.28);
+          osc.stop(now + 0.16);
         } else if (type === 'boss') {
           osc.type = 'triangle';
-          osc.frequency.setValueAtTime(220, now);
-          osc.frequency.setValueAtTime(165, now + 0.16);
-          osc.frequency.setValueAtTime(220, now + 0.32);
-          gain.gain.setValueAtTime(0.16, now);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.55);
+          osc.frequency.setValueAtTime(130, now);
+          osc.frequency.linearRampToValueAtTime(82, now + 0.38);
+          gain.gain.setValueAtTime(0.11, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
           osc.start(now);
-          osc.stop(now + 0.55);
+          osc.stop(now + 0.38);
         } else if (type === 'victory') {
-          osc.type = 'sine';
-          osc.frequency.setValueAtTime(329.63, now);
-          osc.frequency.setValueAtTime(392.0, now + 0.12);
-          osc.frequency.setValueAtTime(523.25, now + 0.24);
-          osc.frequency.setValueAtTime(659.25, now + 0.36);
-          gain.gain.setValueAtTime(0.16, now);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.65);
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(440, now);
+          osc.frequency.setValueAtTime(554, now + 0.12);
+          osc.frequency.setValueAtTime(659, now + 0.24);
+          gain.gain.setValueAtTime(0.1, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.46);
           osc.start(now);
-          osc.stop(now + 0.65);
+          osc.stop(now + 0.46);
         }
       } catch {
-        // Ignore transient Web Audio errors
+        // Ignore audio errors
       }
     },
     []
   );
 
-  const syncStatsHud = useCallback(() => {
+  const pushParticles = useCallback(
+    (x: number, y: number, color: string, count: number, ringMaxRadius?: number) => {
+      const list = particlesRef.current;
+      if (ringMaxRadius) {
+        if (list.length >= MAX_PARTICLES) list.shift();
+        list.push({
+          x,
+          y,
+          vx: 0,
+          vy: 0,
+          radius: 14,
+          maxRadius: ringMaxRadius,
+          color,
+          alpha: 0.9,
+          decay: 1.9,
+          style: 'ring'
+        });
+      }
+      for (let i = 0; i < count; i++) {
+        if (list.length >= MAX_PARTICLES) list.shift();
+        const angle = Math.random() * Math.PI * 2;
+        const speed = 70 + Math.random() * 210;
+        list.push({
+          x,
+          y,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed,
+          radius: 1.8 + Math.random() * 2.4,
+          color,
+          alpha: 1,
+          decay: 2.1 + Math.random() * 1.4,
+          style: 'spark'
+        });
+      }
+    },
+    []
+  );
+
+  const pushFloatingText = useCallback((x: number, y: number, text: string, color: string, size = 15) => {
+    const list = floatingTextsRef.current;
+    if (list.length > 14) list.shift();
+    list.push({ x, y, text, color, alpha: 1, vy: -48, size });
+  }, []);
+
+  const syncStatsSnapshot = useCallback(() => {
     setStats({
       score: scoreRef.current,
       highScore: highScoreRef.current,
       wave: waveRef.current,
+      chapter: chapterRef.current,
       enemiesDefeated: enemiesDefeatedRef.current,
-      bombsDetonated: bombsDetonatedRef.current,
-      projectilesFired: projectilesFiredRef.current,
-      elapsedTime: elapsedTimeRef.current
+      superKills: superKillsRef.current,
+      elapsedTime: Math.floor(elapsedTimeRef.current)
     });
   }, []);
 
   const restartGame = useCallback(() => {
     ensureAudioInit();
-
     const { width, height } = viewportRef.current;
+
+    scoreRef.current = 0;
+    waveRef.current = 1;
+    chapterRef.current = 1;
+    enemiesDefeatedRef.current = 0;
+    superKillsRef.current = 0;
+    elapsedTimeRef.current = 0;
+    bossActiveRef.current = false;
+    endlessAfterVictoryRef.current = false;
+    spawnedBossChaptersRef.current = new Set();
 
     projectilesRef.current = [];
     enemiesRef.current = [];
     particlesRef.current = [];
     floatingTextsRef.current = [];
     screenShakeRef.current = 0;
-    lastShotTimeRef.current = 0;
-    spawnTimerRef.current = 0;
+    spawnTimerRef.current = 0.35;
 
-    scoreRef.current = 0;
-    waveRef.current = 1;
-    enemiesDefeatedRef.current = 0;
-    bombsDetonatedRef.current = 0;
-    projectilesFiredRef.current = 0;
-    elapsedTimeRef.current = 0;
-    shieldRef.current = 100;
-    bossActiveRef.current = false;
-    nextBossScoreRef.current = 1800;
-
-    pShipRef.current = {
-      x: width / 2,
-      y: height * 0.78,
-      targetX: width / 2,
-      targetY: height * 0.78,
+    shipRef.current = {
+      x: width * 0.5,
+      y: height * 0.8,
+      targetX: width * 0.5,
+      targetY: height * 0.8,
       vx: 0,
       vy: 0,
       width: 52,
       height: 52,
       shield: 100,
-      chargeProgress: 0,
-      isCharging: false,
+      maxShield: 100,
+      chargeEnergy: 45,
+      isCollecting: false,
+      isBeamActive: false,
+      beamHalfWidth: 24,
+      leftRecoil: 0,
+      rightRecoil: 0,
       hitFlash: 0,
-      aimAngle: -Math.PI / 2
+      activeWeapon: 'standby'
     };
 
     setIsNewHighScore(false);
-    setPlayerShield(100);
-    setChargeProgress(0);
-    setBossHud({ active: false, hp: 0, maxHp: 1 });
-    syncStatsHud();
-    setGameStatus('playing');
-  }, [ensureAudioInit, setGameStatus, syncStatsHud]);
+    setGestureLaunchProgress(0);
+    setHudState({
+      shield: 100,
+      charge: 45,
+      weapon: 'standby',
+      isCollecting: false,
+      isBeam: false,
+      bossActive: false,
+      bossName: '',
+      bossHp: 0,
+      bossMaxHp: 1
+    });
 
-  // Toggle native browser fullscreen safely
-  const toggleFullscreen = useCallback(async () => {
+    syncStatsSnapshot();
+    setGameStatus('playing');
+
+    if (controlModeRef.current === 'laptop') {
+      showTransmission(STORY_CHAPTERS[0]);
+    } else {
+      setActiveTransmission(null);
+    }
+  }, [ensureAudioInit, setGameStatus, showTransmission, syncStatsSnapshot]);
+
+  const continueEndless = useCallback(() => {
+    endlessAfterVictoryRef.current = true;
+    waveRef.current += 1;
+    shipRef.current.shield = Math.min(100, shipRef.current.shield + 40);
+    shipRef.current.chargeEnergy = 100;
+    setGameStatus('playing');
+  }, [setGameStatus]);
+
+  const toggleFullscreen = useCallback(() => {
     try {
       if (!document.fullscreenElement) {
-        await document.documentElement.requestFullscreen();
+        document.documentElement.requestFullscreen?.().catch(() => {});
       } else {
-        await document.exitFullscreen();
+        document.exitFullscreen?.().catch(() => {});
       }
     } catch {
-      // Fullscreen may be restricted inside some preview iframes
+      // Fullscreen restricted
     }
   }, []);
 
@@ -407,60 +546,59 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Hold Finger Gun for 0.65s on the Title screen to launch hands-free!
   useEffect(() => {
-    if (gameStatus !== 'title' || !cameraEnabled || detectedGesture !== GestureType.FINGER_GUN) {
-      setGestureLaunchProgress(0);
-      return;
-    }
-
-    const start = performance.now();
-    const duration = 650;
-    let frameId = 0;
-
-    const tick = (now: number) => {
-      const progress = Math.min(1, (now - start) / duration);
-      setGestureLaunchProgress(progress);
-      if (progress >= 1) {
-        restartGame();
-      } else {
-        frameId = requestAnimationFrame(tick);
+    const initStars = (w: number, h: number) => {
+      const stars: Star[] = [];
+      for (let i = 0; i < STAR_COUNT; i++) {
+        const layer = i % 3;
+        stars.push({
+          x: Math.random() * w,
+          y: Math.random() * h,
+          speed: layer === 0 ? 22 : layer === 1 ? 52 : 95,
+          size: layer === 0 ? 1.1 : layer === 1 ? 1.6 : 2.1,
+          alpha: layer === 0 ? 0.25 : layer === 1 ? 0.5 : 0.78
+        });
       }
+      starsRef.current = stars;
     };
 
-    frameId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frameId);
-  }, [gameStatus, cameraEnabled, detectedGesture, restartGame]);
+    const handleResize = () => {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      viewportRef.current = { width: w, height: h };
 
-  // Keyboard shortcuts + fallback keyboard/mouse listeners
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+        canvas.width = Math.floor(w * dpr);
+        canvas.height = Math.floor(h * dpr);
+        const ctx = canvas.getContext('2d');
+        if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+
+      if (starsRef.current.length === 0) initStars(w, h);
+      shipRef.current.x = clamp(shipRef.current.x, 40, w - 40);
+      shipRef.current.y = clamp(shipRef.current.y, 80, h - 48);
+    };
+
+    handleResize();
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' || e.key === 'p' || e.key === 'P') {
-        if (gameStatusRef.current === 'playing') {
-          setGameStatus('paused');
-        } else if (gameStatusRef.current === 'paused') {
-          setGameStatus('playing');
-        }
-        return;
-      }
-
-      if (e.key === 'm' || e.key === 'M') {
-        setSoundEnabled(prev => !prev);
-        return;
-      }
-
-      if (e.key === 'e' || e.key === 'E') {
-        pointerRef.current.detonateQueued = true;
-      }
-
       keysRef.current.add(e.code);
+      if (e.code === 'Escape' || e.code === 'KeyP') {
+        if (gameStatusRef.current === 'playing') setGameStatus('paused');
+        else if (gameStatusRef.current === 'paused') setGameStatus('playing');
+      }
+      if (e.code === 'Space' && gameStatusRef.current === 'playing') {
+        e.preventDefault();
+      }
     };
-
     const onKeyUp = (e: KeyboardEvent) => {
       keysRef.current.delete(e.code);
-      if (e.key === 'Shift' && pShipRef.current.chargeProgress >= 0.95) {
-        pointerRef.current.detonateQueued = true;
-      }
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -471,1514 +609,1250 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     };
   }, [setGameStatus]);
 
-  // Keep canvas matched to exact full viewport dimensions with crisp DPR scaling
+  // === MAIN 60FPS LIGHTWEIGHT ENGINE ===
   useEffect(() => {
-    const buildStars = (w: number, h: number): Star[] => {
-      const count = Math.min(220, Math.max(90, Math.floor((w * h) / 9500)));
-      const list: Star[] = [];
-      for (let i = 0; i < count; i++) {
-        const layer = i % 3; // 0 = far, 1 = mid, 2 = near
-        list.push({
-          x: Math.random() * w,
-          y: Math.random() * h,
-          speed: layer === 0 ? 18 : layer === 1 ? 44 : 92,
-          size: layer === 0 ? 0.9 : layer === 1 ? 1.4 : 2.1,
-          alpha: layer === 0 ? 0.32 : layer === 1 ? 0.58 : 0.9,
-          layer
-        });
-      }
-      return list;
-    };
-
-    const handleResize = () => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-
-      const prevW = viewportRef.current.width || window.innerWidth;
-      const prevH = viewportRef.current.height || window.innerHeight;
-      const w = window.innerWidth;
-      const h = window.innerHeight;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-
-      viewportRef.current = { width: w, height: h };
-      canvas.width = Math.floor(w * dpr);
-      canvas.height = Math.floor(h * dpr);
-      canvas.style.width = `${w}px`;
-      canvas.style.height = `${h}px`;
-
-      // Preserve ship relative coordinates proportionally on resize
-      const ship = pShipRef.current;
-      ship.x = (ship.x / prevW) * w;
-      ship.y = (ship.y / prevH) * h;
-      ship.targetX = (ship.targetX / prevW) * w;
-      ship.targetY = (ship.targetY / prevH) * h;
-
-      starsRef.current = buildStars(w, h);
-    };
-
-    handleResize();
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
-  }, []);
-
-  // Main continuous 60fps canvas simulation & rendering loop
-  useEffect(() => {
-    let animFrame = 0;
+    let rafId = 0;
     let lastTime = performance.now();
-    let secondsAccum = 0;
+    let launchHoldSeconds = 0;
 
-    const addFloatingText = (x: number, y: number, text: string, color: string, size = 13) => {
-      floatingTextsRef.current.push({
-        id: `ft_${Date.now()}_${Math.random()}`,
-        x,
-        y,
-        text,
-        color,
-        alpha: 1,
-        vy: -42,
-        size
-      });
+    const fireProjectile = (proj: Omit<Projectile, 'id'>) => {
+      if (projectilesRef.current.length >= MAX_PROJECTILES) return;
+      projectilesRef.current.push({ ...proj, id: `p_${++uidCounterRef.current}` });
     };
 
-    const awardScore = (points: number, popupX?: number, popupY?: number, popupColor = '#38bdf8') => {
-      scoreRef.current += points;
+    const handleEnemyKilled = (enemy: Enemy) => {
+      scoreRef.current += enemy.points;
+      enemiesDefeatedRef.current += 1;
+      shipRef.current.chargeEnergy = Math.min(100, shipRef.current.chargeEnergy + (enemy.isBoss ? 35 : 5));
+      pushParticles(enemy.x, enemy.y, enemy.color, enemy.isBoss ? 18 : 7, enemy.isBoss ? 90 : 34);
+      pushFloatingText(enemy.x, enemy.y - 10, `+${enemy.points}`, enemy.color, enemy.isBoss ? 18 : 13);
+
       if (scoreRef.current > highScoreRef.current) {
         highScoreRef.current = scoreRef.current;
-        saveHighScore(highScoreRef.current);
+        saveHighScore(controlModeRef.current, highScoreRef.current);
         setIsNewHighScore(true);
       }
-      if (popupX !== undefined && popupY !== undefined) {
-        addFloatingText(popupX, popupY, `+${points}`, popupColor, 13);
+
+      if (enemy.isBoss) {
+        bossActiveRef.current = false;
+        screenShakeRef.current = 12;
+        playSound('victory');
+
+        if (enemy.type === 'sovereign' && controlModeRef.current === 'laptop' && !endlessAfterVictoryRef.current) {
+          syncStatsSnapshot();
+          setGameStatus('victory');
+          return;
+        }
       }
-      syncStatsHud();
+
+      const targetWave = Math.floor(scoreRef.current / 650) + 1;
+      if (targetWave > waveRef.current) {
+        waveRef.current = targetWave;
+        const newCh = getChapterForWave(targetWave);
+        if (controlModeRef.current === 'laptop' && newCh.chapter > chapterRef.current) {
+          chapterRef.current = newCh.chapter;
+          showTransmission(newCh);
+        } else {
+          pushFloatingText(viewportRef.current.width * 0.5, viewportRef.current.height * 0.32, `Wave ${targetWave}`, '#38bdf8', 22);
+        }
+      }
+      syncStatsSnapshot();
     };
 
-    const applyPlayerDamage = (amount: number) => {
-      const next = Math.max(0, shieldRef.current - amount);
-      shieldRef.current = next;
-      pShipRef.current.shield = next;
-      pShipRef.current.hitFlash = 1;
-      setPlayerShield(next);
-      playSynthSound('damage');
-      screenShakeRef.current = Math.max(screenShakeRef.current, 0.55);
+    const triggerClosedFistBlast = (x: number, y: number, supercharged: boolean) => {
+      const now = performance.now();
+      if (now - lastFistBlastTimeRef.current < 450) return;
 
-      if (next <= 0 && gameStatusRef.current === 'playing') {
-        syncStatsHud();
-        setGameStatus('gameover');
-      }
-    };
+      const ship = shipRef.current;
 
-    const detonateHyperBomb = (ship: SpaceShipState, now: number) => {
-      ship.chargeProgress = 0;
-      setChargeProgress(0);
-      screenShakeRef.current = 1.6;
-      playSynthSound('detonate');
-      addFloatingText(ship.x, ship.y - 48, 'HYPER-BOMB', '#f43f5e', 16);
+      if (ship.chargeEnergy >= 60) {
+        // Full / Major Hyper-Nova Detonation!
+        lastFistBlastTimeRef.current = now;
+        const fullPower = ship.chargeEnergy >= 95 || supercharged;
+        ship.chargeEnergy = 0;
+        screenShakeRef.current = fullPower ? 13 : 9;
+        playSound('nova');
 
-      // Expanding concentric shockwave rings
-      for (let i = 0; i < 3; i++) {
-        particlesRef.current.push({
-          id: `shock_${now}_${i}`,
-          x: ship.x,
-          y: ship.y,
-          vx: 0,
-          vy: 0,
-          radius: 28 + i * 32,
-          maxRadius: Math.max(viewportRef.current.width, viewportRef.current.height) * 0.95,
-          color: i === 0 ? '#f43f5e' : '#38bdf8',
-          alpha: 0.95 - i * 0.2,
-          decay: 1.45,
-          style: 'shockwave'
-        });
-      }
+        const { width, height } = viewportRef.current;
+        const blastRadius = fullPower ? Math.max(width, height) * 0.65 : Math.max(width, height) * 0.4;
+        pushParticles(x, y, fullPower ? '#f59e0b' : '#fb7185', 18, blastRadius);
+        pushFloatingText(
+          x,
+          y - 34,
+          supercharged ? 'DUAL FIST SUPERNOVA!' : fullPower ? 'HYPER-NOVA DETONATION!' : 'NOVA SHOCKWAVE!',
+          '#fbbf24',
+          18
+        );
 
-      // Radial burst sparks
-      for (let i = 0; i < 65; i++) {
-        const angle = Math.random() * Math.PI * 2;
-        const speed = 130 + Math.random() * 520;
-        particlesRef.current.push({
-          id: `bomb_sp_${now}_${i}`,
-          x: ship.x,
-          y: ship.y,
-          vx: Math.cos(angle) * speed,
-          vy: Math.sin(angle) * speed,
-          radius: Math.random() * 3.5 + 1.5,
-          color: i % 2 === 0 ? '#f43f5e' : '#38bdf8',
-          alpha: 1,
-          decay: 0.9 + Math.random() * 0.8,
-          style: 'spark'
-        });
-      }
+        // Clear all enemy bullets on screen
+        projectilesRef.current = projectilesRef.current.filter(p => p.isPlayer);
 
-      // Clear enemy bullets too for true arcade payoff!
-      projectilesRef.current = projectilesRef.current.filter(p => p.isPlayer);
-
-      let defeated = 0;
-      enemiesRef.current = enemiesRef.current
-        .map(enemy => {
-          if (enemy.type === 'boss') {
-            const dmg = 420;
-            enemy.health = Math.max(0, enemy.health - dmg);
+        const remaining: Enemy[] = [];
+        for (const enemy of enemiesRef.current) {
+          const dist = Math.hypot(enemy.x - x, enemy.y - y);
+          if (fullPower || dist <= blastRadius) {
+            const dmg = enemy.isBoss ? (fullPower ? 210 : 120) : 999;
+            enemy.health -= dmg;
             enemy.hitFlash = 1;
-            setBossHud({ active: true, hp: enemy.health, maxHp: enemy.maxHealth });
-            addFloatingText(enemy.x, enemy.y - 30, `-${dmg}`, '#f59e0b', 16);
-
             if (enemy.health <= 0) {
-              bossActiveRef.current = false;
-              waveRef.current += 1;
-              nextBossScoreRef.current = scoreRef.current + 2200 + waveRef.current * 400;
-              const healShield = Math.min(100, shieldRef.current + 25);
-              shieldRef.current = healShield;
-              setPlayerShield(healShield);
-              setBossHud({ active: false, hp: 0, maxHp: 1 });
-              playSynthSound('victory');
-              awardScore(enemy.points, enemy.x, enemy.y, '#f59e0b');
-              addFloatingText(
-                viewportRef.current.width / 2,
-                viewportRef.current.height * 0.32,
-                `WAVE ${waveRef.current} · +25% SHIELD`,
-                '#10b981',
-                18
-              );
-              return null;
+              superKillsRef.current += 1;
+              handleEnemyKilled(enemy);
+            } else {
+              remaining.push(enemy);
             }
-            return enemy;
+          } else {
+            remaining.push(enemy);
           }
-
-          defeated += 1;
-          awardScore(enemy.points, enemy.x, enemy.y, enemy.color);
-          for (let k = 0; k < 12; k++) {
-            const a = Math.random() * Math.PI * 2;
-            const s = 60 + Math.random() * 210;
-            particlesRef.current.push({
-              id: `b_kill_${enemy.id}_${k}`,
-              x: enemy.x,
-              y: enemy.y,
-              vx: Math.cos(a) * s,
-              vy: Math.sin(a) * s,
-              radius: Math.random() * 2.8 + 1.2,
-              color: enemy.color,
-              alpha: 1,
-              decay: 1.4 + Math.random() * 1.1,
-              style: 'spark'
-            });
-          }
-          return null;
-        })
-        .filter(Boolean) as Enemy[];
-
-      enemiesDefeatedRef.current += defeated;
-      bombsDetonatedRef.current += 1;
-      syncStatsHud();
-    };
-
-    const drawBackground = (ctx: CanvasRenderingContext2D, w: number, h: number, dt: number, warpFactor: number) => {
-      // Deep space gradient
-      const bgGrad = ctx.createLinearGradient(0, 0, 0, h);
-      bgGrad.addColorStop(0, '#050811');
-      bgGrad.addColorStop(0.55, '#080e1f');
-      bgGrad.addColorStop(1, '#060a16');
-      ctx.fillStyle = bgGrad;
-      ctx.fillRect(0, 0, w, h);
-
-      // Subtle atmospheric nebula clouds
-      const neb1 = ctx.createRadialGradient(w * 0.22, h * 0.24, 10, w * 0.22, h * 0.24, Math.max(w, h) * 0.42);
-      neb1.addColorStop(0, 'rgba(56, 189, 248, 0.055)');
-      neb1.addColorStop(1, 'rgba(56, 189, 248, 0)');
-      ctx.fillStyle = neb1;
-      ctx.fillRect(0, 0, w, h);
-
-      const neb2 = ctx.createRadialGradient(w * 0.8, h * 0.72, 10, w * 0.8, h * 0.72, Math.max(w, h) * 0.45);
-      neb2.addColorStop(0, 'rgba(99, 102, 241, 0.05)');
-      neb2.addColorStop(1, 'rgba(99, 102, 241, 0)');
-      ctx.fillStyle = neb2;
-      ctx.fillRect(0, 0, w, h);
-
-      // Ultra-subtle tactical sector grid
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.032)';
-      ctx.lineWidth = 1;
-      const gridStep = 64;
-      ctx.beginPath();
-      for (let x = gridStep; x < w; x += gridStep) {
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, h);
-      }
-      for (let y = gridStep; y < h; y += gridStep) {
-        ctx.moveTo(0, y);
-        ctx.lineTo(w, y);
-      }
-      ctx.stroke();
-
-      // Multi-layer parallax starfield
-      for (const star of starsRef.current) {
-        star.y += star.speed * warpFactor * dt;
-        if (star.y > h + 4) {
-          star.y = -4;
-          star.x = Math.random() * w;
         }
-        ctx.fillStyle = `rgba(226, 232, 240, ${star.alpha})`;
-        ctx.beginPath();
-        if (warpFactor > 1.35 && star.layer === 2) {
-          ctx.fillRect(star.x, star.y, star.size, star.size * 4.5);
-        } else {
-          ctx.arc(star.x, star.y, star.size, 0, Math.PI * 2);
-          ctx.fill();
-        }
+        enemiesRef.current = remaining;
+      } else if (ship.chargeEnergy >= 22) {
+        // Quick Concussion Pulse Shot (shoot collected energy directly straight ahead!)
+        lastFistBlastTimeRef.current = now;
+        ship.chargeEnergy = Math.max(0, ship.chargeEnergy - 22);
+        ship.leftRecoil = 1;
+        ship.rightRecoil = 1;
+        playSound('pulse');
+        pushParticles(x, y - 24, '#fbbf24', 5);
+        fireProjectile({
+          x,
+          y: y - 28,
+          vx: 0,
+          vy: -820,
+          radius: 13,
+          damage: 78,
+          color: '#fbbf24',
+          isPlayer: true,
+          kind: 'pulse',
+          life: 1.5
+        });
       }
     };
 
-    const drawShip = (ctx: CanvasRenderingContext2D, ship: SpaceShipState, now: number, isFiring: boolean) => {
-      ctx.save();
-      ctx.translate(ship.x, ship.y);
+    const spawnEnemy = (w: number) => {
+      const wave = waveRef.current;
+      const diffMult = difficultyRef.current === 'easy' ? 0.8 : difficultyRef.current === 'hard' ? 1.25 : 1;
+      const id = `e_${++uidCounterRef.current}`;
+      const margin = 52;
+      const x = margin + Math.random() * Math.max(60, w - margin * 2);
 
-      const roll = Math.max(-0.36, Math.min(0.36, (ship.targetX - ship.x) * 0.012));
-      ctx.rotate(roll);
+      const isLaptop = controlModeRef.current === 'laptop';
+      const shouldSpawnCarrier =
+        !bossActiveRef.current &&
+        ((isLaptop && wave === 5 && !spawnedBossChaptersRef.current.has(3)) ||
+          (!isLaptop && wave > 0 && wave % 4 === 0 && !spawnedBossChaptersRef.current.has(wave)));
+      const shouldSpawnSovereign =
+        !bossActiveRef.current && isLaptop && wave >= 9 && !spawnedBossChaptersRef.current.has(5);
 
-      const primaryColor = ship.hitFlash > 0.15 ? '#f43f5e' : ship.isCharging ? '#f43f5e' : '#38bdf8';
-
-      // Twin engine glow
-      const thrusterLen = 14 + Math.sin(now * 0.045) * 4 + (isFiring ? 5 : 0);
-      const thrGrad = ctx.createLinearGradient(0, 18, 0, 18 + thrusterLen);
-      thrGrad.addColorStop(0, primaryColor);
-      thrGrad.addColorStop(1, 'rgba(56, 189, 248, 0)');
-      ctx.fillStyle = thrGrad;
-      ctx.beginPath();
-      ctx.moveTo(-10, 17);
-      ctx.lineTo(-5, 17);
-      ctx.lineTo(-7.5, 17 + thrusterLen);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.beginPath();
-      ctx.moveTo(5, 17);
-      ctx.lineTo(10, 17);
-      ctx.lineTo(7.5, 17 + thrusterLen);
-      ctx.closePath();
-      ctx.fill();
-
-      // Main starfighter hull
-      ctx.shadowBlur = 14;
-      ctx.shadowColor = primaryColor;
-      ctx.strokeStyle = primaryColor;
-      ctx.lineWidth = 2.4;
-      ctx.fillStyle = '#0c1326';
-
-      ctx.beginPath();
-      ctx.moveTo(0, -25);
-      ctx.lineTo(8, -9);
-      ctx.lineTo(26, 11);
-      ctx.lineTo(14, 13);
-      ctx.lineTo(10, 20);
-      ctx.lineTo(4, 16);
-      ctx.lineTo(-4, 16);
-      ctx.lineTo(-10, 20);
-      ctx.lineTo(-14, 13);
-      ctx.lineTo(-26, 11);
-      ctx.lineTo(-8, -9);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Inner wing detail lines
-      ctx.shadowBlur = 0;
-      ctx.strokeStyle = 'rgba(226, 232, 240, 0.35)';
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.moveTo(-7, -4);
-      ctx.lineTo(-18, 9);
-      ctx.moveTo(7, -4);
-      ctx.lineTo(18, 9);
-      ctx.stroke();
-
-      // Cockpit canopy
-      ctx.fillStyle = '#f59e0b';
-      ctx.beginPath();
-      ctx.ellipse(0, -4, 3.6, 7.5, 0, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.restore();
-
-      // Shield hit ripple
-      if (ship.hitFlash > 0.05) {
-        ctx.save();
-        ctx.strokeStyle = `rgba(244, 63, 94, ${ship.hitFlash * 0.8})`;
-        ctx.lineWidth = 2.5;
-        ctx.beginPath();
-        ctx.arc(ship.x, ship.y, 34 + (1 - ship.hitFlash) * 14, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
+      if (shouldSpawnSovereign) {
+        bossActiveRef.current = true;
+        spawnedBossChaptersRef.current.add(5);
+        playSound('boss');
+        const hp = Math.round(940 * diffMult);
+        enemiesRef.current.push({
+          id,
+          x: w * 0.5,
+          y: -70,
+          vx: 88,
+          vy: 42,
+          width: 148,
+          height: 82,
+          type: 'sovereign',
+          health: hp,
+          maxHealth: hp,
+          points: 2500,
+          color: '#fb7185',
+          shootCooldown: 1.4,
+          speed: 95,
+          phaseTimer: 0,
+          hitFlash: 0,
+          isBoss: true,
+          bossTitle: 'Dreadnought Sovereign'
+        });
+        return;
       }
 
-      // Hyper-Bomb charge ring
-      if (ship.chargeProgress > 0.01) {
-        ctx.save();
-        ctx.translate(ship.x, ship.y);
-        const ready = ship.chargeProgress >= 0.95;
-
-        ctx.strokeStyle = ready ? '#f59e0b' : 'rgba(244, 63, 94, 0.25)';
-        ctx.lineWidth = ready ? 3 : 2;
-        ctx.beginPath();
-        ctx.arc(0, 0, 44, 0, Math.PI * 2);
-        ctx.stroke();
-
-        if (!ready) {
-          ctx.strokeStyle = '#f43f5e';
-          ctx.shadowBlur = 10;
-          ctx.shadowColor = '#f43f5e';
-          ctx.lineWidth = 3;
-          ctx.beginPath();
-          ctx.arc(0, 0, 44, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * ship.chargeProgress);
-          ctx.stroke();
-        } else {
-          ctx.fillStyle = '#f59e0b';
-          ctx.font = '700 11px "JetBrains Mono", monospace';
-          ctx.textAlign = 'center';
-          ctx.fillText('CLENCH FIST', 0, -54);
-        }
-        ctx.restore();
-      }
-    };
-
-    const drawHandReticle = (
-      ctx: CanvasRenderingContext2D,
-      trackData: TrackingResult | null,
-      ship: SpaceShipState,
-      w: number,
-      h: number
-    ) => {
-      if (!cameraEnabledRef.current || !trackData?.cursorPosition) return;
-
-      const rx = ship.targetX;
-      const ry = ship.targetY;
-
-      ctx.save();
-      const accent =
-        trackData.gesture === GestureType.FINGER_GUN
-          ? '#38bdf8'
-          : trackData.gesture === GestureType.OPEN_PALM
-            ? '#f43f5e'
-            : trackData.gesture === GestureType.CLOSED_FIST
-              ? '#f59e0b'
-              : 'rgba(148, 163, 184, 0.7)';
-
-      // Subtle dashed tether from finger target to ship when moving rapidly
-      if (getDistance2D({ x: ship.x, y: ship.y }, { x: rx, y: ry }) > 14) {
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.16)';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([4, 6]);
-        ctx.beginPath();
-        ctx.moveTo(ship.x, ship.y);
-        ctx.lineTo(rx, ry);
-        ctx.stroke();
-        ctx.setLineDash([]);
+      if (shouldSpawnCarrier) {
+        bossActiveRef.current = true;
+        spawnedBossChaptersRef.current.add(isLaptop ? 3 : wave);
+        playSound('boss');
+        const hp = Math.round((460 + wave * 42) * diffMult);
+        enemiesRef.current.push({
+          id,
+          x: w * 0.5,
+          y: -64,
+          vx: 78,
+          vy: 44,
+          width: 124,
+          height: 70,
+          type: 'carrier',
+          health: hp,
+          maxHealth: hp,
+          points: 1200,
+          color: '#a855f7',
+          shootCooldown: 1.5,
+          speed: 85,
+          phaseTimer: 0,
+          hitFlash: 0,
+          isBoss: true,
+          bossTitle: 'Vespera Vanguard Carrier'
+        });
+        return;
       }
 
-      // Minimal holographic tracking reticle at finger coordinate
-      ctx.strokeStyle = accent;
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.arc(rx, ry, 10, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.fillStyle = accent;
-      ctx.beginPath();
-      ctx.arc(rx, ry, 2.2, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.restore();
-    };
-
-    const drawEnemy = (ctx: CanvasRenderingContext2D, enemy: Enemy) => {
-      ctx.save();
-      ctx.translate(enemy.x, enemy.y);
-
-      const strokeCol = enemy.hitFlash > 0.15 ? '#ffffff' : enemy.color;
-      ctx.strokeStyle = strokeCol;
-      ctx.lineWidth = 2.4;
-      ctx.fillStyle = 'rgba(10, 15, 30, 0.82)';
-      ctx.shadowBlur = 10;
-      ctx.shadowColor = enemy.color;
-
-      if (enemy.type === 'boss') {
-        ctx.beginPath();
-        ctx.moveTo(-78, -18);
-        ctx.lineTo(-46, -42);
-        ctx.lineTo(46, -42);
-        ctx.lineTo(78, -18);
-        ctx.lineTo(56, 22);
-        ctx.lineTo(24, 42);
-        ctx.lineTo(-24, 42);
-        ctx.lineTo(-56, 22);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-
-        // Reactor core
-        ctx.fillStyle = enemy.color;
-        ctx.beginPath();
-        ctx.arc(0, -10, 13 + Math.sin(enemy.pulseTimer) * 3.5, 0, Math.PI * 2);
-        ctx.fill();
-
-        // Twin plasma turrets
-        ctx.fillStyle = '#f43f5e';
-        ctx.beginPath();
-        ctx.arc(-34, 14, 5.5, 0, Math.PI * 2);
-        ctx.arc(34, 14, 5.5, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (enemy.type === 'bomber') {
-        ctx.beginPath();
-        ctx.moveTo(0, -21);
-        ctx.lineTo(22, -4);
-        ctx.lineTo(15, 18);
-        ctx.lineTo(-15, 18);
-        ctx.lineTo(-22, -4);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.shadowBlur = 0;
-        ctx.strokeStyle = 'rgba(167, 139, 250, 0.35)';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.arc(0, 0, 26 + Math.sin(enemy.pulseTimer) * 2.5, 0, Math.PI * 2);
-        ctx.stroke();
-      } else if (enemy.type === 'kamikaze') {
-        ctx.beginPath();
-        ctx.moveTo(0, 18);
-        ctx.lineTo(13, -15);
-        ctx.lineTo(0, -6);
-        ctx.lineTo(-13, -15);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.strokeStyle = '#f43f5e';
-        ctx.beginPath();
-        ctx.moveTo(0, -10);
-        ctx.lineTo(0, -24 - Math.sin(enemy.pulseTimer) * 5);
-        ctx.stroke();
+      const roll = Math.random();
+      if (wave >= 4 && roll < 0.24) {
+        const hp = Math.round((24 + wave * 3) * diffMult);
+        enemiesRef.current.push({
+          id,
+          x,
+          y: -30,
+          vx: (Math.random() - 0.5) * 120,
+          vy: (150 + wave * 10) * diffMult,
+          width: 36,
+          height: 36,
+          type: 'interceptor',
+          health: hp,
+          maxHealth: hp,
+          points: 140,
+          color: '#fb7185',
+          shootCooldown: 1.9,
+          speed: 175 * diffMult,
+          phaseTimer: Math.random() * 6,
+          hitFlash: 0
+        });
+      } else if (wave >= 2 && roll < 0.5) {
+        const hp = Math.round((56 + wave * 8) * diffMult);
+        enemiesRef.current.push({
+          id,
+          x,
+          y: -40,
+          vx: (Math.random() - 0.5) * 35,
+          vy: (68 + wave * 4) * diffMult,
+          width: 52,
+          height: 46,
+          type: 'brute',
+          health: hp,
+          maxHealth: hp,
+          points: 200,
+          color: '#f59e0b',
+          shootCooldown: 2.1,
+          speed: 75 * diffMult,
+          phaseTimer: Math.random() * 6,
+          hitFlash: 0
+        });
+      } else if (roll < 0.78) {
+        const hp = Math.round((30 + wave * 4) * diffMult);
+        enemiesRef.current.push({
+          id,
+          x,
+          y: -32,
+          vx: 0,
+          vy: (96 + wave * 7) * diffMult,
+          width: 42,
+          height: 38,
+          type: 'raider',
+          health: hp,
+          maxHealth: hp,
+          points: 110,
+          color: '#a855f7',
+          shootCooldown: 2.2,
+          speed: 105 * diffMult,
+          phaseTimer: Math.random() * 6,
+          hitFlash: 0
+        });
       } else {
-        // Scout saucer
-        ctx.beginPath();
-        ctx.ellipse(0, 0, 18, 9.5, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.arc(0, -3, 6.5, Math.PI, 0);
-        ctx.stroke();
-
-        ctx.fillStyle = Math.sin(enemy.pulseTimer) > 0 ? enemy.color : 'rgba(16, 185, 129, 0.25)';
-        ctx.beginPath();
-        ctx.arc(-8, 3, 2.2, 0, Math.PI * 2);
-        ctx.arc(8, 3, 2.2, 0, Math.PI * 2);
-        ctx.fill();
+        const hp = Math.round((20 + wave * 3) * diffMult);
+        enemiesRef.current.push({
+          id,
+          x,
+          y: -28,
+          vx: (Math.random() - 0.5) * 45,
+          vy: (110 + wave * 7) * diffMult,
+          width: 34,
+          height: 32,
+          type: 'scout',
+          health: hp,
+          maxHealth: hp,
+          points: 80,
+          color: '#38bdf8',
+          shootCooldown: 2.8,
+          speed: 115 * diffMult,
+          phaseTimer: Math.random() * 6,
+          hitFlash: 0
+        });
       }
-
-      // Small health bar for damaged multi-hit non-boss enemies
-      if (enemy.type !== 'boss' && enemy.health < enemy.maxHealth) {
-        ctx.shadowBlur = 0;
-        const barW = 30;
-        const ratio = Math.max(0, enemy.health / enemy.maxHealth);
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.8)';
-        ctx.fillRect(-barW / 2, -enemy.height / 2 - 11, barW, 3.5);
-        ctx.fillStyle = enemy.color;
-        ctx.fillRect(-barW / 2, -enemy.height / 2 - 11, barW * ratio, 3.5);
-      }
-
-      ctx.restore();
     };
 
     const tick = (now: number) => {
-      const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+      const dt = Math.min((now - lastTime) / 1000, 0.05);
       lastTime = now;
+      collectAnimPhaseRef.current += dt * 4.2;
 
       const canvas = canvasRef.current;
-      if (!canvas) {
-        animFrame = requestAnimationFrame(tick);
-        return;
-      }
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        animFrame = requestAnimationFrame(tick);
-        return;
-      }
-
-      const { width, height } = viewportRef.current;
-      const dpr = canvas.width / Math.max(1, width);
+      const ctx = canvas?.getContext('2d');
+      const { width: w, height: h } = viewportRef.current;
       const status = gameStatusRef.current;
-      const ship = pShipRef.current;
-      const trackData = trackingResultRef.current;
+      const mode = controlModeRef.current;
+      const frame = trackingResultRef.current;
 
-      ctx.save();
-      ctx.scale(dpr, dpr);
+      // Hands-free launch on Title screen: hold Index Up or Open Palm for ~0.7s
+      if (status === 'title') {
+        const holdingLaunch =
+          Boolean(
+            frame?.primaryHand &&
+              (frame.primaryHand.gesture === GestureType.INDEX_UP ||
+                frame.primaryHand.gesture === GestureType.OPEN_PALM)
+          ) || Boolean(frame?.twoHandBeamActive);
 
-      // Screen shake
-      if (screenShakeRef.current > 0.02 && status === 'playing') {
-        const sx = (Math.random() - 0.5) * screenShakeRef.current * 18;
-        const sy = (Math.random() - 0.5) * screenShakeRef.current * 18;
-        ctx.translate(sx, sy);
-        screenShakeRef.current = lerp(screenShakeRef.current, 0, Math.min(1, 9 * dt));
-      } else if (status !== 'playing') {
-        screenShakeRef.current = 0;
-      }
-
-      const warp = status === 'playing' ? (ship.isCharging ? 1.8 : 1.15) : 0.45;
-      drawBackground(ctx, width, height, dt, warp);
-
-      // Update ship target position (live even on title screen so player feels immediate camera response!)
-      const hasHand = Boolean(cameraEnabledRef.current && trackData?.cursorPosition);
-      let activeGesture = GestureType.NONE;
-      let isFiring = false;
-      let isChargingInput = false;
-      let triggerDetonate = false;
-
-      if (status !== 'paused') {
-        const pad = 34;
-
-        if (hasHand && trackData?.cursorPosition) {
-          activeGesture = trackData.gesture;
-
-          // Expand central camera box slightly [0.08..0.92] -> full viewport [0..1] so corners are effortless to reach!
-          const normX = Math.max(0, Math.min(1, (1 - trackData.cursorPosition.x - 0.08) / 0.84));
-          const normY = Math.max(0, Math.min(1, (trackData.cursorPosition.y - 0.08) / 0.84));
-
-          ship.targetX = Math.max(pad, Math.min(width - pad, normX * width));
-          ship.targetY = Math.max(pad, Math.min(height - pad, normY * height));
-
-          ship.aimAngle = -Math.PI / 2;
-
-          if (activeGesture === GestureType.FINGER_GUN) {
-            isFiring = true;
+        if (holdingLaunch) {
+          launchHoldSeconds += dt;
+          const pct = clamp(launchHoldSeconds / 0.72, 0, 1);
+          setGestureLaunchProgress(pct);
+          if (pct >= 1) {
+            launchHoldSeconds = 0;
+            restartGame();
           }
-
-          if (activeGesture === GestureType.OPEN_PALM) {
-            isChargingInput = true;
-          }
-          if (activeGesture === GestureType.CLOSED_FIST) {
-            triggerDetonate = true;
-          }
-        } else {
-          // Seamless mouse & keyboard fallback
-          const keys = keysRef.current;
-          const moveSpeed = 520 * dt;
-          let keyMoved = false;
-
-          if (keys.has('ArrowLeft') || keys.has('KeyA')) {
-            ship.targetX -= moveSpeed;
-            keyMoved = true;
-          }
-          if (keys.has('ArrowRight') || keys.has('KeyD')) {
-            ship.targetX += moveSpeed;
-            keyMoved = true;
-          }
-          if (keys.has('ArrowUp') || keys.has('KeyW')) {
-            ship.targetY -= moveSpeed;
-            keyMoved = true;
-          }
-          if (keys.has('ArrowDown') || keys.has('KeyS')) {
-            ship.targetY += moveSpeed;
-            keyMoved = true;
-          }
-
-          if (!keyMoved && pointerRef.current.active) {
-            ship.targetX = pointerRef.current.x;
-            ship.targetY = pointerRef.current.y;
-          }
-
-          ship.targetX = Math.max(pad, Math.min(width - pad, ship.targetX));
-          ship.targetY = Math.max(pad, Math.min(height - pad, ship.targetY));
-          ship.aimAngle = -Math.PI / 2;
-
-          isFiring = pointerRef.current.firing || keys.has('Space');
-          isChargingInput = pointerRef.current.charging || keys.has('ShiftLeft') || keys.has('ShiftRight');
-          if (pointerRef.current.detonateQueued) {
-            triggerDetonate = true;
-            pointerRef.current.detonateQueued = false;
-          }
+        } else if (launchHoldSeconds > 0) {
+          launchHoldSeconds = Math.max(0, launchHoldSeconds - dt * 2.5);
+          setGestureLaunchProgress(clamp(launchHoldSeconds / 0.72, 0, 1));
         }
-
-        const followRate = Math.min(1, 1 - Math.pow(0.001, dt));
-        ship.x = lerp(ship.x, ship.targetX, Math.max(0.18, followRate * 0.42));
-        ship.y = lerp(ship.y, ship.targetY, Math.max(0.18, followRate * 0.42));
-        ship.hitFlash = Math.max(0, ship.hitFlash - dt * 3.5);
+      } else {
+        launchHoldSeconds = 0;
       }
 
-      // === ACTIVE GAMEPLAY SIMULATION ===
+      for (const s of starsRef.current) {
+        s.y += s.speed * dt;
+        if (s.y > h + 4) {
+          s.y = -4;
+          s.x = Math.random() * w;
+        }
+      }
+
       if (status === 'playing') {
-        const diff = difficultyRef.current;
+        elapsedTimeRef.current += dt;
+        const ship = shipRef.current;
+        const keys = keysRef.current;
 
-        // 1. Firing dual straight-ahead plasma lasers
-        if (isFiring) {
-          const fireInterval = diff === 'hard' ? 155 : diff === 'easy' ? 115 : 130;
-          if (now - lastShotTimeRef.current >= fireInterval) {
-            lastShotTimeRef.current = now;
-            const bulletSpeed = 860;
-            const cannonOffset = 13;
+        ship.leftRecoil = Math.max(0, ship.leftRecoil - dt * 6);
+        ship.rightRecoil = Math.max(0, ship.rightRecoil - dt * 6);
+        ship.hitFlash = Math.max(0, ship.hitFlash - dt * 3.5);
+        screenShakeRef.current = Math.max(0, screenShakeRef.current - dt * 28);
 
-            projectilesRef.current.push(
-              {
-                id: `pl_${now}_l`,
-                x: ship.x - cannonOffset,
-                y: ship.y - 12,
-                vx: 0,
-                vy: -bulletSpeed,
-                radius: 3.5,
-                damage: 20,
-                color: '#38bdf8',
-                isPlayer: true
-              },
-              {
-                id: `pl_${now}_r`,
-                x: ship.x + cannonOffset,
-                y: ship.y - 12,
-                vx: 0,
-                vy: -bulletSpeed,
-                radius: 3.5,
-                damage: 20,
-                color: '#38bdf8',
-                isPlayer: true
-              }
-            );
+        let fireTwinCannons = false;
+        let fireSpread = false;
+        let wantCollect = false;
+        let wantFistBlast = false;
+        let superchargedBlast = false;
+        let wantTwoHandBeam = false;
+        let agileDodge = false;
 
-            for (let i = 0; i < 2; i++) {
-              particlesRef.current.push({
-                id: `muz_${now}_${i}`,
-                x: ship.x + (i === 0 ? -cannonOffset : cannonOffset),
-                y: ship.y - 16,
-                vx: (Math.random() - 0.5) * 70,
-                vy: -170 - Math.random() * 90,
-                radius: 1.8,
-                color: '#7dd3fc',
-                alpha: 0.9,
-                decay: 4.0,
-                style: 'spark'
-              });
-            }
+        if (frame && frame.controlPoint) {
+          ship.targetX = clamp(frame.controlPoint.x * w, 38, w - 38);
+          ship.targetY = clamp(frame.controlPoint.y * h, h * 0.24, h - 46);
 
-            playSynthSound('laser');
-            projectilesFiredRef.current += 2;
-          }
-        }
-
-        // 2. Hyper-Bomb charging (Open Palm or Shift/Right-Click)
-        if (isChargingInput) {
-          ship.isCharging = true;
-          const prevStep = Math.floor(ship.chargeProgress * 12);
-          ship.chargeProgress = Math.min(1, ship.chargeProgress + 0.85 * dt);
-          if (Math.floor(ship.chargeProgress * 12) > prevStep) {
-            playSynthSound('charge');
-          }
-
-          if (Math.random() < 0.55) {
-            const a = Math.random() * Math.PI * 2;
-            const dist = 54 + Math.random() * 44;
-            particlesRef.current.push({
-              id: `ch_${now}_${Math.random()}`,
-              x: ship.x + Math.cos(a) * dist,
-              y: ship.y + Math.sin(a) * dist,
-              vx: -Math.cos(a) * 165,
-              vy: -Math.sin(a) * 165,
-              radius: 2,
-              color: '#f43f5e',
-              alpha: 0.85,
-              decay: 1.9,
-              style: 'smoke'
-            });
-          }
-        } else {
-          ship.isCharging = false;
-          if (!triggerDetonate && ship.chargeProgress > 0) {
-            ship.chargeProgress = Math.max(0, ship.chargeProgress - 0.9 * dt);
-          }
-        }
-
-        // Sync charge bar to React HUD at ~20Hz max
-        if (now - lastHudChargeSyncRef.current > 50 || ship.chargeProgress === 0 || ship.chargeProgress >= 0.95) {
-          lastHudChargeSyncRef.current = now;
-          setChargeProgress(ship.chargeProgress);
-        }
-
-        // 3. Hyper-Bomb Detonation (Closed Fist or E/Release)
-        if (triggerDetonate) {
-          if (ship.chargeProgress >= 0.95) {
-            detonateHyperBomb(ship, now);
-          } else if (ship.chargeProgress > 0.1) {
-            ship.chargeProgress = 0;
-            setChargeProgress(0);
-          }
-        }
-
-        // 4. Spawn enemies & Boss
-        const diffMod = diff === 'hard' ? -0.32 : diff === 'easy' ? 0.35 : 0;
-        const spawnInterval = Math.max(0.55, 1.85 - waveRef.current * 0.16 + diffMod);
-
-        spawnTimerRef.current += dt;
-        if (spawnTimerRef.current >= spawnInterval) {
-          spawnTimerRef.current = 0;
-
-          if (!bossActiveRef.current) {
-            const pool: ('scout' | 'bomber' | 'kamikaze')[] = ['scout', 'scout', 'bomber'];
-            if (waveRef.current >= 2 || scoreRef.current >= 500) {
-              pool.push('kamikaze');
-            }
-            const type = pool[Math.floor(Math.random() * pool.length)];
-            const spawnX = 56 + Math.random() * Math.max(100, width - 112);
-
-            let color = '#10b981';
-            let health = 20;
-            let points = 100;
-            let speed = 82 + Math.random() * 48;
-
-            if (type === 'bomber') {
-              color = '#a78bfa';
-              health = 45;
-              points = 250;
-              speed = 50 + Math.random() * 28;
-            } else if (type === 'kamikaze') {
-              color = '#f43f5e';
-              health = 24;
-              points = 200;
-              speed = 135 + Math.random() * 55;
-            }
-
-            health += (waveRef.current - 1) * 10;
-            points += (waveRef.current - 1) * 25;
-
-            enemiesRef.current.push({
-              id: `en_${now}_${Math.random()}`,
-              x: spawnX,
-              y: -36,
-              vx: (Math.random() - 0.5) * (type === 'kamikaze' ? 50 : 36),
-              vy: speed,
-              width: type === 'bomber' ? 46 : type === 'kamikaze' ? 30 : 38,
-              height: type === 'bomber' ? 40 : type === 'kamikaze' ? 32 : 24,
-              type,
-              health,
-              maxHealth: health,
-              points,
-              color,
-              shootCooldown: 1.1 + Math.random() * 2.1,
-              speed,
-              pulseTimer: Math.random() * 6,
-              hitFlash: 0
-            });
-          }
-        }
-
-        // Boss trigger
-        if (!bossActiveRef.current && scoreRef.current >= nextBossScoreRef.current) {
-          const bossMaxHp = 650 + waveRef.current * 240;
-          bossActiveRef.current = true;
-          setBossHud({ active: true, hp: bossMaxHp, maxHp: bossMaxHp });
-          playSynthSound('boss');
-          addFloatingText(width / 2, height * 0.28, `DREADNOUGHT APPROACHING`, '#f59e0b', 18);
-
-          enemiesRef.current.push({
-            id: `boss_${now}`,
-            x: width / 2,
-            y: -90,
-            vx: 65 + waveRef.current * 10,
-            vy: 42,
-            width: 156,
-            height: 86,
-            type: 'boss',
-            health: bossMaxHp,
-            maxHealth: bossMaxHp,
-            points: 1500 + waveRef.current * 300,
-            color: '#f59e0b',
-            shootCooldown: 1.6,
-            speed: 65,
-            pulseTimer: 0,
-            hitFlash: 0
-          });
-        }
-
-        // 5. Update projectiles
-        projectilesRef.current = projectilesRef.current
-          .map(p => {
-            p.x += p.vx * dt;
-            p.y += p.vy * dt;
-            if (p.x < -24 || p.x > width + 24 || p.y < -24 || p.y > height + 24) return null;
-            return p;
-          })
-          .filter(Boolean) as Projectile[];
-
-        // 6. Update enemies
-        enemiesRef.current = enemiesRef.current
-          .map(enemy => {
-            enemy.pulseTimer += dt * 4.5;
-            enemy.hitFlash = Math.max(0, enemy.hitFlash - dt * 5);
-
-            if (enemy.type === 'boss') {
-              const targetY = Math.min(155, height * 0.22);
-              if (enemy.y < targetY) {
-                enemy.y += enemy.vy * dt;
+          if (mode === 'laptop' && frame.handCount === 2) {
+            // Two Hands active in Laptop Mode -> Beam Gun OR Dual-Fist Supernova!
+            if (frame.bothFist) {
+              wantFistBlast = true;
+              superchargedBlast = true;
+            } else if (frame.twoHandBeamActive) {
+              // Spread between hands adjusts Beam Gun width (narrow = high-DPS focus, wide = sweep)
+              ship.beamHalfWidth = lerp(ship.beamHalfWidth, clamp(frame.handSpread * 56, 16, 42), 0.25);
+              if (ship.chargeEnergy > 4) {
+                wantTwoHandBeam = true;
               } else {
-                enemy.y = targetY + Math.sin(enemy.pulseTimer * 0.4) * 18;
-                enemy.x += enemy.vx * dt;
-                if (enemy.x < 110) {
-                  enemy.x = 110;
-                  enemy.vx = Math.abs(enemy.vx);
-                } else if (enemy.x > width - 110) {
-                  enemy.x = width - 110;
-                  enemy.vx = -Math.abs(enemy.vx);
-                }
-              }
-
-              enemy.shootCooldown -= dt;
-              if (enemy.shootCooldown <= 0) {
-                enemy.shootCooldown = diff === 'hard' ? 1.05 : diff === 'easy' ? 2.0 : 1.45;
-                const count = diff === 'hard' ? 12 : 9;
-                const bSpeed = 230 + waveRef.current * 12;
-                for (let i = 0; i < count; i++) {
-                  const ang = (i * Math.PI * 2) / count + enemy.pulseTimer * 0.18;
-                  projectilesRef.current.push({
-                    id: `eb_${enemy.id}_${now}_${i}`,
-                    x: enemy.x,
-                    y: enemy.y + 18,
-                    vx: Math.cos(ang) * bSpeed,
-                    vy: Math.sin(ang) * bSpeed,
-                    radius: 4.5,
-                    damage: 14,
-                    color: '#f59e0b',
-                    isPlayer: false
-                  });
-                }
+                // Out of beam energy -> keep firing both twin cannons seamlessly!
+                fireTwinCannons = true;
               }
             } else {
-              enemy.y += enemy.vy * dt;
-              enemy.x += enemy.vx * dt;
-
-              if (enemy.x < 36) {
-                enemy.x = 36;
-                enemy.vx = Math.abs(enemy.vx);
-              } else if (enemy.x > width - 36) {
-                enemy.x = width - 36;
-                enemy.vx = -Math.abs(enemy.vx);
-              }
-
-              if (enemy.type === 'scout') {
-                enemy.shootCooldown -= dt;
-                if (enemy.shootCooldown <= 0) {
-                  enemy.shootCooldown = 1.8 + Math.random() * 2.2;
-                  projectilesRef.current.push({
-                    id: `sc_${enemy.id}_${now}`,
-                    x: enemy.x,
-                    y: enemy.y + 14,
-                    vx: 0,
-                    vy: 295,
-                    radius: 3.5,
-                    damage: 10,
-                    color: '#10b981',
-                    isPlayer: false
-                  });
-                }
-              } else if (enemy.type === 'bomber') {
-                enemy.shootCooldown -= dt;
-                if (enemy.shootCooldown <= 0) {
-                  enemy.shootCooldown = 2.4 + Math.random() * 2.4;
-                  const ang = Math.atan2(ship.y - enemy.y, ship.x - enemy.x);
-                  projectilesRef.current.push({
-                    id: `bm_${enemy.id}_${now}`,
-                    x: enemy.x,
-                    y: enemy.y + 16,
-                    vx: Math.cos(ang) * 245,
-                    vy: Math.sin(ang) * 245,
-                    radius: 5.2,
-                    damage: 14,
-                    color: '#a78bfa',
-                    isPlayer: false
-                  });
-                }
-              } else if (enemy.type === 'kamikaze') {
-                if (Math.abs(ship.x - enemy.x) < 95 && enemy.vy < 390) {
-                  enemy.vy += 260 * dt;
-                }
-              }
-
-              if (enemy.y > height + 45) {
-                applyPlayerDamage(enemy.type === 'bomber' ? 12 : 7);
-                return null;
-              }
+              // One hand fist + one hand open -> prioritize collecting or twin fire
+              const g = frame.primaryHand?.gesture ?? GestureType.NONE;
+              if (g === GestureType.OPEN_PALM) wantCollect = true;
+              else if (g === GestureType.INDEX_UP) fireTwinCannons = true;
+              else if (g === GestureType.PEACE_SIGN) fireSpread = true;
             }
-
-            return enemy;
-          })
-          .filter(Boolean) as Enemy[];
-
-        // 7. Collisions: Projectiles vs Enemies & Player
-        projectilesRef.current = projectilesRef.current
-          .map(proj => {
-            if (proj.isPlayer) {
-              for (let i = 0; i < enemiesRef.current.length; i++) {
-                const enemy = enemiesRef.current[i];
-                const hitRadius = enemy.type === 'boss' ? 72 : enemy.width * 0.56 + 6;
-                if (getDistance2D(proj, enemy) < hitRadius) {
-                  enemy.health -= proj.damage;
-                  enemy.hitFlash = 1;
-                  playSynthSound('hit');
-                  screenShakeRef.current = Math.max(screenShakeRef.current, 0.08);
-
-                  if (enemy.type === 'boss') {
-                    setBossHud({ active: true, hp: Math.max(0, enemy.health), maxHp: enemy.maxHealth });
-                  }
-
-                  for (let k = 0; k < 4; k++) {
-                    particlesRef.current.push({
-                      id: `hit_${proj.id}_${k}`,
-                      x: proj.x,
-                      y: proj.y,
-                      vx: (Math.random() - 0.5) * 160,
-                      vy: (Math.random() - 0.5) * 160,
-                      radius: Math.random() * 2 + 1,
-                      color: proj.color,
-                      alpha: 1,
-                      decay: 3.4,
-                      style: 'spark'
-                    });
-                  }
-
-                  if (enemy.health <= 0) {
-                    const burstCount = enemy.type === 'boss' ? 50 : 14;
-                    for (let k = 0; k < burstCount; k++) {
-                      const a = Math.random() * Math.PI * 2;
-                      const spd = (enemy.type === 'boss' ? 90 : 50) + Math.random() * 210;
-                      particlesRef.current.push({
-                        id: `kill_${enemy.id}_${k}`,
-                        x: enemy.x,
-                        y: enemy.y,
-                        vx: Math.cos(a) * spd,
-                        vy: Math.sin(a) * spd,
-                        radius: Math.random() * (enemy.type === 'boss' ? 4.5 : 2.8) + 1.4,
-                        color: enemy.color,
-                        alpha: 1,
-                        decay: 1.1 + Math.random() * 1.4,
-                        style: 'spark'
-                      });
-                    }
-
-                    enemiesDefeatedRef.current += 1;
-
-                    if (enemy.type === 'boss') {
-                      bossActiveRef.current = false;
-                      waveRef.current += 1;
-                      nextBossScoreRef.current = scoreRef.current + enemy.points + 2000 + waveRef.current * 450;
-                      const repaired = Math.min(100, shieldRef.current + 25);
-                      shieldRef.current = repaired;
-                      setPlayerShield(repaired);
-                      setBossHud({ active: false, hp: 0, maxHp: 1 });
-                      playSynthSound('victory');
-                      addFloatingText(width / 2, height * 0.32, `WAVE ${waveRef.current} · +25% SHIELD`, '#10b981', 18);
-                    }
-
-                    awardScore(enemy.points, enemy.x, enemy.y, enemy.color);
-                    enemiesRef.current.splice(i, 1);
-                  }
-
-                  return null;
-                }
-              }
-            } else if (getDistance2D(proj, ship) < 26) {
-              applyPlayerDamage(proj.damage);
-              for (let k = 0; k < 8; k++) {
-                particlesRef.current.push({
-                  id: `pdmg_${proj.id}_${k}`,
-                  x: proj.x,
-                  y: proj.y,
-                  vx: (Math.random() - 0.5) * 160,
-                  vy: (Math.random() - 0.5) * 160,
-                  radius: 2.2,
-                  color: proj.color,
-                  alpha: 1,
-                  decay: 2.6,
-                  style: 'spark'
-                });
-              }
-              return null;
+          } else {
+            // Single-Hand Control (Phone/Exhibition Mode OR 1-Hand Play in Laptop Mode)
+            // Fires BOTH ship cannons together automatically!
+            const g = frame.primaryHand?.gesture ?? GestureType.NONE;
+            if (g === GestureType.INDEX_UP) {
+              fireTwinCannons = true;
+            } else if (g === GestureType.PEACE_SIGN) {
+              fireSpread = true;
+            } else if (g === GestureType.OPEN_PALM) {
+              wantCollect = true;
+            } else if (g === GestureType.CLOSED_FIST) {
+              wantFistBlast = true;
+            } else if (g === GestureType.INDEX_DOWN) {
+              agileDodge = true;
             }
-            return proj;
-          })
-          .filter(Boolean) as Projectile[];
+          }
+        } else {
+          // Seamless Keyboard / Mouse / Touch fallback
+          const moveSpeed = 480;
+          let kx = 0;
+          let ky = 0;
+          if (keys.has('ArrowLeft') || keys.has('KeyA')) kx -= 1;
+          if (keys.has('ArrowRight') || keys.has('KeyD')) kx += 1;
+          if (keys.has('ArrowUp') || keys.has('KeyW')) ky -= 1;
+          if (keys.has('ArrowDown') || keys.has('KeyS')) ky += 1;
 
-        // 8. Ship-to-enemy direct collisions
-        enemiesRef.current = enemiesRef.current
-          .map(enemy => {
-            const threshold = enemy.type === 'boss' ? 84 : 34;
-            if (getDistance2D(ship, enemy) < threshold) {
-              const dmg = enemy.type === 'boss' ? 35 : enemy.type === 'kamikaze' ? 26 : 18;
-              applyPlayerDamage(dmg);
+          if (kx !== 0 || ky !== 0) {
+            pointerRef.current.active = false;
+            ship.targetX = clamp(ship.targetX + kx * moveSpeed * dt, 38, w - 38);
+            ship.targetY = clamp(ship.targetY + ky * moveSpeed * dt, h * 0.24, h - 46);
+          } else if (pointerRef.current.active) {
+            ship.targetX = clamp(pointerRef.current.x, 38, w - 38);
+            ship.targetY = clamp(pointerRef.current.y, h * 0.24, h - 46);
+          }
 
-              for (let k = 0; k < 14; k++) {
-                const a = Math.random() * Math.PI * 2;
-                particlesRef.current.push({
-                  id: `cr_${enemy.id}_${k}`,
-                  x: enemy.x,
-                  y: enemy.y,
-                  vx: Math.cos(a) * 190,
-                  vy: Math.sin(a) * 190,
-                  radius: 2.6,
-                  color: '#f43f5e',
-                  alpha: 1,
-                  decay: 1.7,
-                  style: 'spark'
-                });
-              }
-
-              if (enemy.type === 'boss') {
-                enemy.health = Math.max(0, enemy.health - 70);
-                setBossHud({ active: true, hp: enemy.health, maxHp: enemy.maxHealth });
-                if (enemy.health <= 0) {
-                  bossActiveRef.current = false;
-                  waveRef.current += 1;
-                  nextBossScoreRef.current = scoreRef.current + enemy.points + 2000;
-                  setBossHud({ active: false, hp: 0, maxHp: 1 });
-                  awardScore(enemy.points, enemy.x, enemy.y, '#f59e0b');
-                  return null;
-                }
-                return enemy;
-              }
-              return null;
-            }
-            return enemy;
-          })
-          .filter(Boolean) as Enemy[];
-
-        // 9. Engine exhaust trail
-        if (Math.random() < 0.65) {
-          particlesRef.current.push({
-            id: `eng_${now}_${Math.random()}`,
-            x: ship.x + (Math.random() - 0.5) * 14,
-            y: ship.y + 22,
-            vx: (Math.random() - 0.5) * 35,
-            vy: 95 + Math.random() * 110,
-            radius: Math.random() * 2.2 + 0.9,
-            color: ship.isCharging ? '#f43f5e' : '#38bdf8',
-            alpha: 0.9,
-            decay: 2.8,
-            style: 'spark'
-          });
+          if (keys.has('ShiftLeft') || keys.has('ShiftRight') || pointerRef.current.collecting) {
+            wantCollect = true;
+          }
+          if (keys.has('KeyE') || pointerRef.current.detonateQueued) {
+            wantFistBlast = true;
+            pointerRef.current.detonateQueued = false;
+          }
+          if (keys.has('KeyB') && mode === 'laptop' && ship.chargeEnergy > 4) {
+            wantTwoHandBeam = true;
+          }
+          if (keys.has('KeyQ') || keys.has('Digit2')) fireSpread = true;
+          if (keys.has('Space') || pointerRef.current.firing) fireTwinCannons = true;
         }
 
-        // 10. Elapsed combat clock
-        secondsAccum += dt;
-        if (secondsAccum >= 1) {
-          secondsAccum -= 1;
-          elapsedTimeRef.current += 1;
-          syncStatsHud();
+        ship.isCollecting = wantCollect;
+        ship.isBeamActive = wantTwoHandBeam;
+
+        const followRate = agileDodge ? 0.32 : wantCollect ? 0.18 : 0.24;
+        const prevX = ship.x;
+        const prevY = ship.y;
+        ship.x = lerp(ship.x, ship.targetX, 1 - Math.pow(1 - followRate, dt * 60));
+        ship.y = lerp(ship.y, ship.targetY, 1 - Math.pow(1 - followRate, dt * 60));
+        ship.vx = (ship.x - prevX) / Math.max(dt, 0.001);
+        ship.vy = (ship.y - prevY) / Math.max(dt, 0.001);
+
+        // Energy collection with Open Palm (fast visual collection + slow passive regen)
+        if (wantCollect) {
+          ship.chargeEnergy = Math.min(100, ship.chargeEnergy + dt * 38);
+        } else if (!wantTwoHandBeam) {
+          ship.chargeEnergy = Math.min(100, ship.chargeEnergy + dt * 5);
+        }
+
+        // Execute Active Weapon / Gesture Action
+        if (wantFistBlast) {
+          triggerClosedFistBlast(ship.x, ship.y, superchargedBlast);
+          ship.activeWeapon = 'nova';
+        } else if (wantTwoHandBeam) {
+          ship.activeWeapon = 'beam';
+          ship.chargeEnergy = Math.max(0, ship.chargeEnergy - dt * 22);
+
+          // Narrower focused beam deals higher single-target DPS; wider beam sweeps multiple lanes
+          const focusBonus = ship.beamHalfWidth < 22 ? 25 : 17;
+          if (now - lastBeamTickRef.current >= 70) {
+            lastBeamTickRef.current = now;
+            for (let i = enemiesRef.current.length - 1; i >= 0; i--) {
+              const e = enemiesRef.current[i];
+              if (e.y < ship.y && Math.abs(e.x - ship.x) < ship.beamHalfWidth + e.width * 0.46) {
+                e.health -= focusBonus;
+                e.hitFlash = 1;
+                pushParticles(e.x, e.y + e.height * 0.25, '#fbbf24', 2);
+                if (e.health <= 0) {
+                  enemiesRef.current.splice(i, 1);
+                  superKillsRef.current += 1;
+                  handleEnemyKilled(e);
+                }
+              }
+            }
+          }
+        } else {
+          // Both twin cannons ALWAYS fire together with 1 hand!
+          if (fireTwinCannons && now - lastPlasmaTimeRef.current >= 145) {
+            lastPlasmaTimeRef.current = now;
+            ship.leftRecoil = 1;
+            ship.rightRecoil = 1;
+            fireProjectile({
+              x: ship.x - 17,
+              y: ship.y - 24,
+              vx: 0,
+              vy: -780,
+              radius: 4.5,
+              damage: 17,
+              color: '#38bdf8',
+              isPlayer: true,
+              kind: 'plasma',
+              life: 1.5
+            });
+            fireProjectile({
+              x: ship.x + 17,
+              y: ship.y - 24,
+              vx: 0,
+              vy: -780,
+              radius: 4.5,
+              damage: 17,
+              color: '#38bdf8',
+              isPlayer: true,
+              kind: 'plasma',
+              life: 1.5
+            });
+            playSound('plasma');
+          }
+
+          if (fireSpread && now - lastSpreadTimeRef.current >= 235) {
+            lastSpreadTimeRef.current = now;
+            ship.leftRecoil = 1;
+            ship.rightRecoil = 1;
+            const angles = [-0.26, 0, 0.26];
+            for (const ang of angles) {
+              fireProjectile({
+                x: ship.x,
+                y: ship.y - 24,
+                vx: Math.sin(ang) * 700,
+                vy: -Math.cos(ang) * 700,
+                radius: 4.5,
+                damage: 14,
+                color: '#34d399',
+                isPlayer: true,
+                kind: 'spread',
+                life: 1.4
+              });
+            }
+            playSound('spread');
+          }
+
+          if (wantCollect) ship.activeWeapon = 'collecting';
+          else if (fireSpread) ship.activeWeapon = 'spread';
+          else if (fireTwinCannons) ship.activeWeapon = 'twin';
+          else if (agileDodge) ship.activeWeapon = 'dodge';
+          else ship.activeWeapon = 'standby';
+        }
+
+        // Enemy Spawning
+        spawnTimerRef.current -= dt;
+        const maxEnemies = bossActiveRef.current ? 4 : Math.min(11, 5 + waveRef.current);
+        if (spawnTimerRef.current <= 0 && enemiesRef.current.length < maxEnemies) {
+          spawnEnemy(w);
+          const baseCooldown = Math.max(0.45, 1.35 - waveRef.current * 0.08);
+          const diffFactor = difficultyRef.current === 'easy' ? 1.25 : difficultyRef.current === 'hard' ? 0.78 : 1;
+          spawnTimerRef.current = baseCooldown * diffFactor;
+        }
+
+        // Update Projectiles
+        for (let i = projectilesRef.current.length - 1; i >= 0; i--) {
+          const p = projectilesRef.current[i];
+          p.life -= dt;
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+
+          if (p.life <= 0 || p.y < -40 || p.y > h + 40 || p.x < -40 || p.x > w + 40) {
+            projectilesRef.current.splice(i, 1);
+            continue;
+          }
+
+          if (p.isPlayer) {
+            let consumed = false;
+            for (let j = enemiesRef.current.length - 1; j >= 0; j--) {
+              const e = enemiesRef.current[j];
+              if (
+                Math.abs(p.x - e.x) < e.width * 0.5 + p.radius &&
+                Math.abs(p.y - e.y) < e.height * 0.5 + p.radius
+              ) {
+                e.health -= p.damage;
+                e.hitFlash = 1;
+                pushParticles(p.x, p.y, p.color, p.kind === 'pulse' ? 8 : 3, p.kind === 'pulse' ? 42 : undefined);
+                playSound('hit');
+
+                if (e.health <= 0) {
+                  enemiesRef.current.splice(j, 1);
+                  handleEnemyKilled(e);
+                }
+                if (p.kind !== 'pulse') {
+                  consumed = true;
+                  break;
+                }
+              }
+            }
+            if (consumed) projectilesRef.current.splice(i, 1);
+          } else {
+            const dist = Math.hypot(p.x - ship.x, p.y - ship.y);
+            if (ship.isCollecting && dist < 42 + p.radius) {
+              // Soft energy absorption shield while collecting with Open Palm!
+              projectilesRef.current.splice(i, 1);
+              ship.chargeEnergy = Math.min(100, ship.chargeEnergy + 10);
+              pushParticles(p.x, p.y, '#fb7185', 4);
+              playSound('shield');
+              continue;
+            }
+            if (dist < 24 + p.radius) {
+              projectilesRef.current.splice(i, 1);
+              ship.shield = Math.max(0, ship.shield - p.damage);
+              ship.hitFlash = 1;
+              screenShakeRef.current = 7;
+              pushParticles(ship.x, ship.y, '#fb7185', 6);
+              playSound('damage');
+              if (ship.shield <= 0) {
+                syncStatsSnapshot();
+                setGameStatus('gameover');
+              }
+            }
+          }
+        }
+
+        // Update Enemies
+        for (let i = enemiesRef.current.length - 1; i >= 0; i--) {
+          const e = enemiesRef.current[i];
+          e.phaseTimer += dt;
+          e.hitFlash = Math.max(0, e.hitFlash - dt * 5);
+
+          if (e.isBoss) {
+            const targetY = Math.min(135, h * 0.2);
+            if (e.y < targetY) e.y += e.vy * dt;
+            e.x += e.vx * dt;
+            if (e.x < e.width * 0.55 || e.x > w - e.width * 0.55) {
+              e.vx *= -1;
+              e.x = clamp(e.x, e.width * 0.55, w - e.width * 0.55);
+            }
+          } else {
+            if (e.type === 'raider') {
+              e.x += Math.sin(e.phaseTimer * 3.2) * 115 * dt;
+            } else if (e.type === 'interceptor') {
+              const dx = ship.x - e.x;
+              e.vx = lerp(e.vx, clamp(dx * 1.4, -170, 170), dt * 2.2);
+              e.x += e.vx * dt;
+            } else {
+              e.x += e.vx * dt;
+            }
+            e.y += e.vy * dt;
+            if (e.x < 28 || e.x > w - 28) e.vx *= -1;
+          }
+
+          e.shootCooldown -= dt;
+          if (e.shootCooldown <= 0 && e.y > 24 && e.y < h * 0.72) {
+            if (e.isBoss) {
+              const volley = e.type === 'sovereign' ? [-0.35, -0.16, 0, 0.16, 0.35] : [-0.25, 0, 0.25];
+              for (const ang of volley) {
+                fireProjectile({
+                  x: e.x,
+                  y: e.y + e.height * 0.45,
+                  vx: Math.sin(ang) * 280,
+                  vy: Math.cos(ang) * 280,
+                  radius: 5.5,
+                  damage: 14,
+                  color: '#fb7185',
+                  isPlayer: false,
+                  kind: 'enemy',
+                  life: 3.5
+                });
+              }
+              e.shootCooldown = e.type === 'sovereign' ? 1.25 : 1.55;
+            } else {
+              const dx = ship.x - e.x;
+              const dy = ship.y - e.y;
+              const d = Math.max(1, Math.hypot(dx, dy));
+              fireProjectile({
+                x: e.x,
+                y: e.y + e.height * 0.4,
+                vx: (dx / d) * 230,
+                vy: (dy / d) * 230,
+                radius: 4.5,
+                damage: 11,
+                color: '#fb7185',
+                isPlayer: false,
+                kind: 'enemy',
+                life: 3.2
+              });
+              e.shootCooldown = Math.max(1.4, 2.7 - waveRef.current * 0.08);
+            }
+          }
+
+          if (
+            Math.abs(e.x - ship.x) < (e.width + ship.width) * 0.38 &&
+            Math.abs(e.y - ship.y) < (e.height + ship.height) * 0.38
+          ) {
+            const dmg = ship.isCollecting ? 8 : 20;
+            ship.shield = Math.max(0, ship.shield - dmg);
+            ship.hitFlash = 1;
+            screenShakeRef.current = 9;
+            playSound('damage');
+            if (!e.isBoss) {
+              pushParticles(e.x, e.y, e.color, 7);
+              enemiesRef.current.splice(i, 1);
+            }
+            if (ship.shield <= 0) {
+              syncStatsSnapshot();
+              setGameStatus('gameover');
+            }
+            continue;
+          }
+
+          if (!e.isBoss && e.y > h + 50) {
+            enemiesRef.current.splice(i, 1);
+          }
+        }
+
+        // Update Particles & Floating Texts
+        for (let i = particlesRef.current.length - 1; i >= 0; i--) {
+          const pt = particlesRef.current[i];
+          if (pt.style === 'ring') {
+            pt.radius += ((pt.maxRadius ?? 100) - pt.radius) * Math.min(1, dt * 8);
+            pt.alpha -= pt.decay * dt;
+          } else {
+            pt.x += pt.vx * dt;
+            pt.y += pt.vy * dt;
+            pt.alpha -= pt.decay * dt;
+          }
+          if (pt.alpha <= 0) particlesRef.current.splice(i, 1);
+        }
+
+        for (let i = floatingTextsRef.current.length - 1; i >= 0; i--) {
+          const ft = floatingTextsRef.current[i];
+          ft.y += ft.vy * dt;
+          ft.alpha -= dt * 1.1;
+          if (ft.alpha <= 0) floatingTextsRef.current.splice(i, 1);
+        }
+
+        if (now - lastHudSyncRef.current >= 95) {
+          lastHudSyncRef.current = now;
+          const boss = enemiesRef.current.find(e => e.isBoss);
+          setHudState({
+            shield: Math.round(ship.shield),
+            charge: Math.round(ship.chargeEnergy),
+            weapon: ship.activeWeapon,
+            isCollecting: ship.isCollecting,
+            isBeam: ship.isBeamActive,
+            bossActive: Boolean(boss),
+            bossName: boss?.bossTitle ?? '',
+            bossHp: Math.max(0, Math.round(boss?.health ?? 0)),
+            bossMaxHp: boss?.maxHealth ?? 1
+          });
         }
       }
 
-      // === RENDER ENTITIES (even when paused, render frozen battle frame) ===
-      for (const proj of projectilesRef.current) {
+      // === RENDER 60FPS CANVAS (Zero shadowBlur) ===
+      if (ctx) {
         ctx.save();
-        ctx.shadowBlur = 10;
-        ctx.shadowColor = proj.color;
-        ctx.fillStyle = proj.color;
-        ctx.beginPath();
-        ctx.arc(proj.x, proj.y, proj.radius, 0, Math.PI * 2);
-        ctx.fill();
+        if (screenShakeRef.current > 0.3) {
+          const mag = screenShakeRef.current;
+          ctx.translate((Math.random() - 0.5) * mag, (Math.random() - 0.5) * mag);
+        }
+
+        ctx.fillStyle = '#060913';
+        ctx.fillRect(0, 0, w, h);
+
+        const chapterObj = STORY_CHAPTERS[clamp(chapterRef.current - 1, 0, STORY_CHAPTERS.length - 1)];
+        const ambientGrad = ctx.createRadialGradient(w * 0.5, h * 0.22, 40, w * 0.5, h * 0.35, Math.max(w, h) * 0.72);
+        ambientGrad.addColorStop(0, chapterObj.bgTint);
+        ambientGrad.addColorStop(1, 'rgba(6, 9, 19, 0)');
+        ctx.fillStyle = ambientGrad;
+        ctx.fillRect(0, 0, w, h);
+
+        for (const s of starsRef.current) {
+          ctx.fillStyle = `rgba(226, 232, 240, ${s.alpha})`;
+          ctx.fillRect(s.x, s.y, s.size, s.size);
+        }
+
+        if (status !== 'title' && status !== 'instructions') {
+          const ship = shipRef.current;
+
+          // Two-Hand Beam Gun Visual (scales width with two-hand spread!)
+          if (ship.isBeamActive) {
+            const bw = ship.beamHalfWidth;
+            ctx.save();
+            ctx.fillStyle = 'rgba(251, 191, 36, 0.17)';
+            ctx.fillRect(ship.x - bw, 0, bw * 2, ship.y - 20);
+            ctx.fillStyle = 'rgba(56, 189, 248, 0.45)';
+            ctx.fillRect(ship.x - bw * 0.52, 0, bw * 1.04, ship.y - 20);
+            ctx.fillStyle = '#fffbeb';
+            ctx.fillRect(ship.x - bw * 0.22, 0, bw * 0.44, ship.y - 20);
+            ctx.restore();
+          }
+
+          // Projectiles
+          for (const p of projectilesRef.current) {
+            ctx.fillStyle = p.color;
+            ctx.beginPath();
+            if (p.kind === 'plasma' || p.kind === 'spread') {
+              ctx.roundRect(p.x - p.radius * 0.55, p.y - p.radius * 2.2, p.radius * 1.1, p.radius * 4.4, 3);
+              ctx.fill();
+            } else if (p.kind === 'pulse') {
+              ctx.fillStyle = 'rgba(251, 191, 36, 0.28)';
+              ctx.arc(p.x, p.y, p.radius * 1.45, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.beginPath();
+              ctx.fillStyle = '#fef3c7';
+              ctx.arc(p.x, p.y, p.radius * 0.72, 0, Math.PI * 2);
+              ctx.fill();
+            } else {
+              ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+
+          // Enemies
+          for (const e of enemiesRef.current) {
+            ctx.save();
+            ctx.translate(e.x, e.y);
+            const fill = e.hitFlash > 0.2 ? '#ffffff' : e.color;
+
+            if (e.isBoss) {
+              ctx.fillStyle = '#0f172a';
+              ctx.strokeStyle = fill;
+              ctx.lineWidth = 2.5;
+              ctx.beginPath();
+              ctx.moveTo(0, e.height * 0.5);
+              ctx.lineTo(e.width * 0.5, 0);
+              ctx.lineTo(e.width * 0.36, -e.height * 0.48);
+              ctx.lineTo(-e.width * 0.36, -e.height * 0.48);
+              ctx.lineTo(-e.width * 0.5, 0);
+              ctx.closePath();
+              ctx.fill();
+              ctx.stroke();
+
+              ctx.fillStyle = fill;
+              ctx.beginPath();
+              ctx.arc(0, 0, 14, 0, Math.PI * 2);
+              ctx.fill();
+            } else {
+              ctx.fillStyle = '#0f172a';
+              ctx.strokeStyle = fill;
+              ctx.lineWidth = 2;
+              ctx.beginPath();
+              if (e.type === 'brute') {
+                ctx.roundRect(-e.width * 0.46, -e.height * 0.44, e.width * 0.92, e.height * 0.88, 7);
+              } else {
+                ctx.moveTo(0, e.height * 0.5);
+                ctx.lineTo(e.width * 0.5, -e.height * 0.35);
+                ctx.lineTo(0, -e.height * 0.12);
+                ctx.lineTo(-e.width * 0.5, -e.height * 0.35);
+                ctx.closePath();
+              }
+              ctx.fill();
+              ctx.stroke();
+
+              ctx.fillStyle = fill;
+              ctx.beginPath();
+              ctx.arc(0, 0, 4.5, 0, Math.PI * 2);
+              ctx.fill();
+            }
+
+            if (!e.isBoss && e.health < e.maxHealth) {
+              const barW = e.width * 0.78;
+              ctx.fillStyle = 'rgba(15, 23, 42, 0.8)';
+              ctx.fillRect(-barW * 0.5, -e.height * 0.65, barW, 3.5);
+              ctx.fillStyle = e.color;
+              ctx.fillRect(-barW * 0.5, -e.height * 0.65, barW * clamp(e.health / e.maxHealth, 0, 1), 3.5);
+            }
+            ctx.restore();
+          }
+
+          // Player Starfighter
+          ctx.save();
+          ctx.translate(ship.x, ship.y);
+          const tilt = clamp(ship.vx * 0.0005, -0.22, 0.22);
+          ctx.rotate(tilt);
+
+          // Open Palm Energy Collection Vortex + Protective Veil
+          if (ship.isCollecting) {
+            ctx.beginPath();
+            ctx.arc(0, 0, 42, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(251, 113, 133, 0.11)';
+            ctx.fill();
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = ship.chargeEnergy >= 60 ? '#fbbf24' : '#fb7185';
+            ctx.stroke();
+
+            // 6 inward-streaming energy orbs illustrating "collect with open hand"
+            const phase = collectAnimPhaseRef.current;
+            for (let k = 0; k < 6; k++) {
+              const ang = (k / 6) * Math.PI * 2 + phase * 0.65;
+              const t = (phase + k * 0.17) % 1;
+              const r = (1 - t) * 58 + 14;
+              ctx.fillStyle = ship.chargeEnergy >= 60 ? '#fbbf24' : '#fda4af';
+              ctx.beginPath();
+              ctx.arc(Math.cos(ang) * r, Math.sin(ang) * r, 2.5, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+
+          // Charge Progress Ring around ship (shows ready-to-blast Closed Fist energy)
+          if (ship.chargeEnergy >= 22) {
+            ctx.beginPath();
+            ctx.arc(0, 0, 34, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (ship.chargeEnergy / 100));
+            ctx.strokeStyle = ship.chargeEnergy >= 60 ? '#fbbf24' : 'rgba(251, 113, 133, 0.75)';
+            ctx.lineWidth = ship.chargeEnergy >= 95 ? 3 : 2;
+            ctx.stroke();
+          }
+
+          // Twin Wing Cannons (both fire together!)
+          ctx.fillStyle = '#38bdf8';
+          ctx.fillRect(-19.5, -16 + ship.leftRecoil * 5, 5, 16);
+          ctx.fillRect(14.5, -16 + ship.rightRecoil * 5, 5, 16);
+
+          // Engine flame
+          ctx.fillStyle = '#38bdf8';
+          ctx.beginPath();
+          ctx.moveTo(-8, 16);
+          ctx.lineTo(8, 16);
+          ctx.lineTo(0, 26 + Math.random() * 6);
+          ctx.closePath();
+          ctx.fill();
+
+          // Fighter hull
+          ctx.fillStyle = ship.hitFlash > 0.2 ? '#fb7185' : '#0f172a';
+          ctx.strokeStyle = ship.hitFlash > 0.2 ? '#ffffff' : '#e2e8f0';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(0, -26);
+          ctx.lineTo(24, 16);
+          ctx.lineTo(8, 12);
+          ctx.lineTo(0, 18);
+          ctx.lineTo(-8, 12);
+          ctx.lineTo(-24, 16);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+
+          // Cockpit
+          ctx.fillStyle = '#38bdf8';
+          ctx.beginPath();
+          ctx.ellipse(0, -4, 4.5, 9, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+
+          // Particles
+          for (const pt of particlesRef.current) {
+            ctx.save();
+            ctx.globalAlpha = clamp(pt.alpha, 0, 1);
+            if (pt.style === 'ring') {
+              ctx.strokeStyle = pt.color;
+              ctx.lineWidth = 3;
+              ctx.beginPath();
+              ctx.arc(pt.x, pt.y, pt.radius, 0, Math.PI * 2);
+              ctx.stroke();
+            } else {
+              ctx.fillStyle = pt.color;
+              ctx.beginPath();
+              ctx.arc(pt.x, pt.y, pt.radius, 0, Math.PI * 2);
+              ctx.fill();
+            }
+            ctx.restore();
+          }
+
+          ctx.textAlign = 'center';
+          for (const ft of floatingTextsRef.current) {
+            ctx.save();
+            ctx.globalAlpha = clamp(ft.alpha, 0, 1);
+            ctx.font = `700 ${ft.size}px "Outfit", sans-serif`;
+            ctx.fillStyle = ft.color;
+            ctx.fillText(ft.text, ft.x, ft.y);
+            ctx.restore();
+          }
+        }
+
         ctx.restore();
       }
 
-      for (const enemy of enemiesRef.current) {
-        drawEnemy(ctx, enemy);
-      }
-
-      // Update & draw particles
-      particlesRef.current = particlesRef.current
-        .map(p => {
-          if (status !== 'paused') {
-            p.x += p.vx * dt;
-            p.y += p.vy * dt;
-            p.alpha -= p.decay * dt;
-            if (p.style === 'shockwave' && p.maxRadius) {
-              p.radius += (p.maxRadius - p.radius) * Math.min(1, 5.5 * dt);
-            }
-          }
-          if (p.alpha <= 0) return null;
-
-          ctx.save();
-          ctx.globalAlpha = Math.max(0, p.alpha);
-          if (p.style === 'shockwave') {
-            ctx.strokeStyle = p.color;
-            ctx.lineWidth = 3.5;
-            ctx.shadowBlur = 16;
-            ctx.shadowColor = p.color;
-            ctx.beginPath();
-            ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
-            ctx.stroke();
-          } else if (p.style === 'smoke') {
-            ctx.fillStyle = p.color;
-            ctx.beginPath();
-            ctx.arc(p.x, p.y, p.radius * 1.8, 0, Math.PI * 2);
-            ctx.fill();
-          } else {
-            ctx.fillStyle = p.color;
-            ctx.shadowBlur = 6;
-            ctx.shadowColor = p.color;
-            ctx.beginPath();
-            ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
-            ctx.fill();
-          }
-          ctx.restore();
-          return p;
-        })
-        .filter(Boolean) as Particle[];
-
-      // Render player ship & holographic background-hand reticle
-      drawShip(ctx, ship, now, status === 'playing' && isFiring);
-      drawHandReticle(ctx, trackData, ship, width, height);
-
-      // Update & draw floating score/wave popups
-      floatingTextsRef.current = floatingTextsRef.current
-        .map(ft => {
-          if (status !== 'paused') {
-            ft.y += ft.vy * dt;
-            ft.alpha -= 1.05 * dt;
-          }
-          if (ft.alpha <= 0) return null;
-
-          ctx.save();
-          ctx.globalAlpha = Math.max(0, ft.alpha);
-          ctx.font = `700 ${ft.size}px "JetBrains Mono", monospace`;
-          ctx.fillStyle = ft.color;
-          ctx.textAlign = 'center';
-          ctx.fillText(ft.text, ft.x, ft.y);
-          ctx.restore();
-          return ft;
-        })
-        .filter(Boolean) as FloatingText[];
-
-      ctx.restore();
-      animFrame = requestAnimationFrame(tick);
+      rafId = requestAnimationFrame(tick);
     };
 
-    animFrame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(animFrame);
-  }, [playSynthSound, setGameStatus, syncStatsHud]);
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [playSound, pushFloatingText, pushParticles, restartGame, setGameStatus, showTransmission, syncStatsSnapshot, trackingResultRef]);
 
-  // Pointer fallback handlers directly on full-screen canvas
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    pointerRef.current.x = e.clientX;
-    pointerRef.current.y = e.clientY;
-    pointerRef.current.active = true;
-  };
-
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    ensureAudioInit();
-    pointerRef.current.x = e.clientX;
-    pointerRef.current.y = e.clientY;
-    pointerRef.current.active = true;
-    if (e.button === 2) {
-      pointerRef.current.charging = true;
-    } else {
-      pointerRef.current.firing = true;
-    }
-  };
-
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.button === 2) {
-      pointerRef.current.charging = false;
-      if (pShipRef.current.chargeProgress >= 0.95) {
-        pointerRef.current.detonateQueued = true;
-      }
-    } else {
-      pointerRef.current.firing = false;
-    }
-  };
-
-  const shieldStatusLabel =
-    playerShield > 55 ? 'Stable' : playerShield > 25 ? 'Caution' : 'Critical';
-  const shieldColorClass =
-    playerShield > 55 ? 'bg-sky-400' : playerShield > 25 ? 'bg-amber-400' : 'bg-rose-500';
-
-  const gestureMeta = GESTURE_LABELS[detectedGesture];
+  const activeChapter = STORY_CHAPTERS[clamp(stats.chapter - 1, 0, STORY_CHAPTERS.length - 1)];
 
   return (
-    <div className="fixed inset-0 w-screen h-screen overflow-hidden bg-[#060913] text-slate-100 select-none">
-      {/* FULL-SCREEN LIVE GAME CANVAS */}
-      <canvas
-        id="galaxy_canvas"
-        ref={canvasRef}
-        onPointerMove={handlePointerMove}
-        onPointerDown={handlePointerDown}
-        onPointerUp={handlePointerUp}
-        onPointerLeave={() => {
+    <div
+      className="relative w-full h-full select-none overflow-hidden touch-none"
+      onPointerMove={e => {
+        pointerRef.current.x = e.clientX;
+        pointerRef.current.y = e.clientY;
+        pointerRef.current.active = true;
+        if (e.pointerType === 'touch') {
+          pointerRef.current.firing = true;
+        }
+      }}
+      onPointerDown={e => {
+        ensureAudioInit();
+        pointerRef.current.x = e.clientX;
+        pointerRef.current.y = e.clientY;
+        pointerRef.current.active = true;
+        if (e.button === 2) {
+          pointerRef.current.collecting = true;
+        } else {
+          pointerRef.current.firing = true;
+        }
+      }}
+      onPointerUp={e => {
+        if (e.button === 2) {
+          pointerRef.current.collecting = false;
+          pointerRef.current.detonateQueued = true;
+        } else {
           pointerRef.current.firing = false;
-          pointerRef.current.charging = false;
-        }}
-        onContextMenu={e => e.preventDefault()}
-        className="block w-full h-full cursor-crosshair touch-none"
-      />
+        }
+      }}
+      onContextMenu={e => e.preventDefault()}
+    >
+      <canvas ref={canvasRef} className="block w-full h-full" />
 
-      {/* === TOP HUD BAR (UNOBTRUSIVE EDGE OVERLAY) === */}
-      <div className="fixed top-4 inset-x-4 z-20 flex items-start justify-between gap-4 pointer-events-none">
-        {/* Top-Left: Live Score, Wave, Best (clean tabular unboxed telemetry) */}
-        {gameStatus === 'playing' || gameStatus === 'paused' ? (
-          <div className="pointer-events-auto flex items-center gap-4 px-4 py-2 rounded-xl bg-slate-950/65 backdrop-blur-md border border-white/10 font-mono tabular-nums text-sm">
-            <div className="flex items-baseline gap-2">
-              <span className="text-xs font-sans text-slate-400">Score</span>
-              <span className="text-base font-bold text-sky-400">
-                {stats.score.toLocaleString()}
-              </span>
-            </div>
-            <span className="text-slate-600" aria-hidden="true">
-              ·
-            </span>
-            <div className="flex items-baseline gap-2">
-              <span className="text-xs font-sans text-slate-400">Wave</span>
-              <span className="text-base font-bold text-slate-100">{stats.wave}</span>
-            </div>
-            <span className="hidden sm:inline text-slate-600" aria-hidden="true">
-              ·
-            </span>
-            <div className="hidden sm:flex items-baseline gap-2">
-              <span className="text-xs font-sans text-slate-400">Best</span>
-              <span className="text-sm font-semibold text-slate-300">
-                {stats.highScore.toLocaleString()}
-              </span>
-            </div>
-          </div>
-        ) : (
-          <div className="pointer-events-auto px-3.5 py-2 rounded-xl bg-slate-950/55 backdrop-blur-md border border-white/10">
-            <span className="font-display font-bold tracking-tight text-sm text-slate-100 whitespace-nowrap">
-              Gesture Defender
-            </span>
-          </div>
+      {/* === TOP-RIGHT UTILITY BAR === */}
+      <div className="fixed top-3.5 right-3.5 z-20 flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => (cameraEnabled ? stopCamera() : startCamera())}
+          className="h-9 px-2.5 rounded-lg bg-slate-950/75 hover:bg-slate-900 border border-white/10 text-slate-200 text-xs font-medium flex items-center gap-1.5 backdrop-blur-md transition-colors cursor-pointer whitespace-nowrap"
+          title={cameraEnabled ? 'Pause background camera' : 'Enable background camera'}
+        >
+          {cameraEnabled ? <Camera className="w-3.5 h-3.5 text-sky-400" /> : <CameraOff className="w-3.5 h-3.5 text-slate-400" />}
+          <span className="hidden sm:inline">{cameraEnabled ? 'Camera On' : 'Camera Off'}</span>
+        </button>
+
+        {cameraEnabled && (
+          <button
+            type="button"
+            onClick={onToggleCameraPreview}
+            className="w-9 h-9 rounded-lg bg-slate-950/75 hover:bg-slate-900 border border-white/10 text-slate-200 flex items-center justify-center backdrop-blur-md transition-colors cursor-pointer"
+            title={showCameraPreview ? 'Hide camera preview' : 'Show camera preview'}
+            aria-label="Toggle camera preview"
+          >
+            {showCameraPreview ? <EyeOff className="w-4 h-4 text-sky-400" /> : <Eye className="w-4 h-4" />}
+          </button>
         )}
 
-        {/* Top-Right: Compact Functional Utility Controls */}
-        <div className="pointer-events-auto flex items-center gap-2">
-          {(gameStatus === 'playing' || gameStatus === 'paused') && (
-            <button
-              type="button"
-              id="btn_pause_toggle"
-              onClick={() => setGameStatus(gameStatus === 'playing' ? 'paused' : 'playing')}
-              className="h-10 px-3 rounded-xl bg-slate-950/65 hover:bg-slate-900/90 border border-white/10 backdrop-blur-md text-slate-200 flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
-              aria-label={gameStatus === 'playing' ? 'Pause game' : 'Resume game'}
-              title={gameStatus === 'playing' ? 'Pause (P)' : 'Resume (P)'}
-            >
-              {gameStatus === 'playing' ? (
-                <>
-                  <Pause className="w-4 h-4" />
-                  <span className="hidden md:inline">Pause</span>
-                </>
-              ) : (
-                <>
-                  <Play className="w-4 h-4 text-sky-400" />
-                  <span className="hidden md:inline">Resume</span>
-                </>
-              )}
-            </button>
-          )}
+        <button
+          type="button"
+          onClick={() => setSoundEnabled(prev => !prev)}
+          className="w-9 h-9 rounded-lg bg-slate-950/75 hover:bg-slate-900 border border-white/10 text-slate-200 flex items-center justify-center backdrop-blur-md transition-colors cursor-pointer"
+          title={soundEnabled ? 'Mute sound' : 'Unmute sound'}
+          aria-label="Toggle sound"
+        >
+          {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4 text-slate-400" />}
+        </button>
 
-          {/* Background Camera Toggle */}
+        <button
+          type="button"
+          onClick={toggleFullscreen}
+          className="hidden sm:flex w-9 h-9 rounded-lg bg-slate-950/75 hover:bg-slate-900 border border-white/10 text-slate-200 items-center justify-center backdrop-blur-md transition-colors cursor-pointer"
+          title={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+          aria-label="Toggle fullscreen"
+        >
+          {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+        </button>
+
+        {(gameStatus === 'playing' || gameStatus === 'paused') && (
           <button
             type="button"
-            id="btn_camera_toggle"
-            onClick={cameraEnabled ? stopCamera : startCamera}
-            className={`h-10 px-3 rounded-xl border backdrop-blur-md flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-              cameraEnabled
-                ? 'bg-slate-950/65 hover:bg-slate-900/90 border-emerald-400/30 text-emerald-300'
-                : 'bg-slate-950/65 hover:bg-slate-900/90 border-white/10 text-slate-300'
-            }`}
-            title={cameraEnabled ? 'Turn off background camera tracking' : 'Enable background camera tracking'}
+            onClick={() => setGameStatus(gameStatus === 'playing' ? 'paused' : 'playing')}
+            className="w-9 h-9 rounded-lg bg-slate-950/75 hover:bg-slate-900 border border-white/10 text-slate-200 flex items-center justify-center backdrop-blur-md transition-colors cursor-pointer"
+            title={gameStatus === 'playing' ? 'Pause' : 'Resume'}
+            aria-label="Toggle pause"
           >
-            {cameraEnabled ? <Camera className="w-4 h-4" /> : <CameraOff className="w-4 h-4 text-slate-400" />}
-            <span className="hidden sm:inline">
-              {cameraEnabled ? (handDetected ? 'Hand Locked' : 'Camera Active') : 'Enable Camera'}
-            </span>
+            {gameStatus === 'playing' ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 text-sky-400" />}
           </button>
-
-          {/* Optional Camera Preview Toggle (Off by default so camera stays invisible in background) */}
-          {cameraEnabled && (
-            <button
-              type="button"
-              id="btn_preview_toggle"
-              onClick={onToggleCameraPreview}
-              className={`h-10 w-10 rounded-xl border backdrop-blur-md flex items-center justify-center transition-colors cursor-pointer ${
-                showCameraPreview
-                  ? 'bg-sky-500/20 border-sky-400/40 text-sky-300'
-                  : 'bg-slate-950/65 hover:bg-slate-900/90 border-white/10 text-slate-300'
-              }`}
-              aria-label={showCameraPreview ? 'Hide camera preview' : 'Show camera preview'}
-              title={showCameraPreview ? 'Hide camera preview' : 'Peek camera preview'}
-            >
-              {showCameraPreview ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
-            </button>
-          )}
-
-          {/* Sound Toggle */}
-          <button
-            type="button"
-            id="btn_toggle_volume"
-            onClick={() => {
-              ensureAudioInit();
-              setSoundEnabled(prev => !prev);
-            }}
-            className="h-10 w-10 rounded-xl bg-slate-950/65 hover:bg-slate-900/90 border border-white/10 backdrop-blur-md text-slate-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer"
-            aria-label={soundEnabled ? 'Mute sound' : 'Unmute sound'}
-            title={soundEnabled ? 'Mute (M)' : 'Unmute (M)'}
-          >
-            {soundEnabled ? <Volume2 className="w-4 h-4 text-sky-400" /> : <VolumeX className="w-4 h-4 text-slate-500" />}
-          </button>
-
-          {/* Fullscreen Toggle */}
-          <button
-            type="button"
-            id="btn_toggle_fullscreen"
-            onClick={toggleFullscreen}
-            className="h-10 w-10 rounded-xl bg-slate-950/65 hover:bg-slate-900/90 border border-white/10 backdrop-blur-md text-slate-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer"
-            aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
-            title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
-          >
-            {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-          </button>
-        </div>
+        )}
       </div>
 
-      {/* === BOSS HEALTH BAR (TOP CENTER, ONLY DURING BOSS FIGHT) === */}
-      {gameStatus === 'playing' && bossHud.active && (
-        <div className="fixed top-16 sm:top-4 left-1/2 -translate-x-1/2 z-20 w-[calc(100%-2rem)] max-w-sm pointer-events-none animate-slide-down">
-          <div className="px-4 py-2.5 rounded-xl bg-slate-950/80 border border-amber-400/35 backdrop-blur-md space-y-1.5">
-            <div className="flex items-center justify-between text-xs font-mono tabular-nums">
-              <span className="font-sans font-semibold text-amber-300">
-                Dreadnought · Wave {stats.wave}
+      {/* === ACTIVE GAMEPLAY HUD === */}
+      {(gameStatus === 'playing' || gameStatus === 'paused') && (
+        <>
+          <div className="fixed top-3.5 left-3.5 z-10 pointer-events-none space-y-2 max-w-[230px] sm:max-w-[270px]">
+            <div className="flex items-baseline gap-2.5 font-mono tabular-nums">
+              <span className="text-xl sm:text-2xl font-bold text-white tracking-tight">
+                {stats.score.toLocaleString()}
               </span>
-              <span className="text-amber-200">
-                {bossHud.hp} / {bossHud.maxHp} HP
+              <span className="text-xs text-slate-400">
+                {controlMode === 'laptop' ? `Ch.${stats.chapter} · W${stats.wave}` : `Wave ${stats.wave}`}
               </span>
             </div>
-            <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden">
-              <div
-                className="h-full bg-amber-400 transition-all duration-100"
-                style={{ width: `${Math.max(0, (bossHud.hp / bossHud.maxHp) * 100)}%` }}
-              />
-            </div>
-          </div>
-        </div>
-      )}
 
-      {/* === BOTTOM HUD BAR (PLAYING STATE ONLY) === */}
-      {gameStatus === 'playing' && (
-        <div className="fixed bottom-4 inset-x-4 z-20 flex flex-wrap items-end justify-between gap-4 pointer-events-none">
-          {/* Bottom-Left: Shield & Hyper-Bomb Meters */}
-          <div className="flex flex-col sm:flex-row gap-3 sm:gap-5 px-4 py-2.5 rounded-xl bg-slate-950/65 backdrop-blur-md border border-white/10 min-w-[260px]">
-            <div className="space-y-1.5 min-w-[145px]">
-              <div className="flex items-center justify-between gap-3 text-xs">
-                <span className="text-slate-300 font-medium">Shield</span>
-                <span className="font-mono tabular-nums text-slate-200">
-                  {playerShield}% · {shieldStatusLabel}
-                </span>
-              </div>
-              <div className="w-full h-2 rounded-full bg-slate-800/90 overflow-hidden">
-                <div
-                  className={`h-full transition-all duration-150 ${shieldColorClass}`}
-                  style={{ width: `${playerShield}%` }}
-                />
-              </div>
-            </div>
-
-            <div className="space-y-1.5 min-w-[145px]">
-              <div className="flex items-center justify-between gap-3 text-xs">
-                <span className="text-slate-300 font-medium">Hyper-Bomb</span>
-                <span
-                  className={`font-mono tabular-nums ${
-                    chargeProgress >= 0.95 ? 'text-amber-300 font-semibold' : 'text-slate-300'
-                  }`}
-                >
-                  {chargeProgress >= 0.95 ? 'Ready · Fist' : `${Math.round(chargeProgress * 100)}%`}
-                </span>
-              </div>
-              <div className="w-full h-2 rounded-full bg-slate-800/90 overflow-hidden">
-                <div
-                  className={`h-full transition-all duration-75 ${
-                    chargeProgress >= 0.95 ? 'bg-amber-400' : 'bg-rose-500'
-                  }`}
-                  style={{ width: `${chargeProgress * 100}%` }}
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Bottom-Right: Quiet Active Gesture / Input State */}
-          <div className="px-3.5 py-2 rounded-xl bg-slate-950/65 backdrop-blur-md border border-white/10 flex items-center gap-2.5 text-xs">
-            <Hand
-              className={`w-4 h-4 shrink-0 ${
-                handDetected ? 'text-sky-400' : 'text-slate-400'
-              }`}
-            />
-            {cameraEnabled ? (
-              handDetected ? (
-                <div className="flex items-center gap-2 whitespace-nowrap">
-                  <span className="font-semibold text-slate-100">{gestureMeta.name}</span>
-                  <span className="text-slate-500" aria-hidden="true">
-                    ·
-                  </span>
-                  <span className="text-sky-300">{gestureMeta.action}</span>
+            <div className="space-y-1.5">
+              {/* Hull Shield Bar */}
+              <div className="space-y-0.5">
+                <div className="flex items-center justify-between text-[11px] text-slate-300 font-mono tabular-nums">
+                  <span>Hull Shield</span>
+                  <span>{hudState.shield}%</span>
                 </div>
-              ) : (
-                <span className="text-slate-300 whitespace-nowrap">
-                  Background camera listening · Raise hand or use mouse
+                <div className="w-40 sm:w-48 h-1.5 rounded-full bg-slate-900/90 overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-100 ${
+                      hudState.shield > 35 ? 'bg-sky-400' : 'bg-rose-400'
+                    }`}
+                    style={{ width: `${hudState.shield}%` }}
+                  />
+                </div>
+              </div>
+
+              {/* Collected Energy / Nova / Beam Bar */}
+              <div className="space-y-0.5">
+                <div className="flex items-center justify-between text-[11px] text-slate-300 font-mono tabular-nums">
+                  <span>
+                    {hudState.isBeam
+                      ? '2-Hand Beam Firing'
+                      : hudState.charge >= 60
+                        ? 'Charge · Fist to Blast!'
+                        : hudState.isCollecting
+                          ? 'Collecting Energy...'
+                          : 'Energy Charge'}
+                  </span>
+                  <span className={hudState.charge >= 60 ? 'text-amber-300 font-semibold' : ''}>
+                    {hudState.charge}%
+                  </span>
+                </div>
+                <div className="w-40 sm:w-48 h-1.5 rounded-full bg-slate-900/90 overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-100 ${
+                      hudState.charge >= 60
+                        ? 'bg-amber-400'
+                        : hudState.isCollecting
+                          ? 'bg-rose-400'
+                          : 'bg-emerald-400'
+                    }`}
+                    style={{ width: `${hudState.charge}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Boss Health Bar */}
+          {hudState.bossActive && (
+            <div className="fixed top-4 left-1/2 -translate-x-1/2 z-10 pointer-events-none w-56 sm:w-80 text-center space-y-1">
+              <div className="text-xs font-semibold text-rose-300 tracking-wide">{hudState.bossName}</div>
+              <div className="h-2 rounded-full bg-slate-950/90 border border-rose-400/30 overflow-hidden">
+                <div
+                  className="h-full bg-rose-500 transition-all duration-100"
+                  style={{ width: `${Math.round((hudState.bossHp / hudState.bossMaxHp) * 100)}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Story Transmission Banner (Laptop Campaign) */}
+          {activeTransmission && !hudState.bossActive && (
+            <div className="fixed top-14 left-1/2 -translate-x-1/2 z-10 pointer-events-none w-[92%] max-w-lg animate-slide-down">
+              <div className="rounded-xl bg-slate-950/82 backdrop-blur-md border border-white/10 px-4 py-3 shadow-xl">
+                <div className="flex items-center justify-between gap-3 text-xs text-slate-400 mb-1">
+                  <span className="font-semibold text-sky-300">
+                    Chapter {activeTransmission.chapter} · {activeTransmission.title}
+                  </span>
+                  <span>{activeTransmission.commander}</span>
+                </div>
+                <p className="text-xs sm:text-sm text-slate-200 leading-snug">{activeTransmission.briefing}</p>
+              </div>
+            </div>
+          )}
+
+          {/* Bottom-Left Quiet Active Gesture Status */}
+          <div className="fixed bottom-3.5 left-3.5 z-10 pointer-events-none text-xs text-slate-300/90 font-mono">
+            {controlMode === 'laptop' && handHud.handCount === 2 ? (
+              <span>
+                2 Hands Active ·{' '}
+                <span className="text-amber-300 font-semibold">
+                  {handHud.twoHandBeamActive ? '2-Hand Beam Gun' : handHud.bothFist ? 'Dual Fist Supernova' : WEAPON_LABELS[hudState.weapon]}
                 </span>
-              )
+              </span>
             ) : (
-              <span className="text-slate-300 whitespace-nowrap">
-                Mouse &amp; keyboard active · Click to fire
+              <span>
+                {controlMode === 'phone' ? '1-Hand Lock' : '1-Hand'} · {GESTURE_NAMES[handHud.primaryGesture]} ·{' '}
+                <span className="text-sky-300 font-semibold">{WEAPON_LABELS[hudState.weapon]}</span>
+                {controlMode === 'phone' && handHud.ignoredCount > 0 ? ' · Extra hand ignored' : ''}
               </span>
             )}
           </div>
-        </div>
+        </>
       )}
 
-      {/* === TITLE SCREEN OVERLAY === */}
+      {/* === TITLE MENU OVERLAY === */}
       {gameStatus === 'title' && (
-        <div className="fixed inset-0 z-10 flex items-center justify-center p-4 sm:p-6 bg-slate-950/45 backdrop-blur-[2px] animate-fade-in">
-          <div className="w-full max-w-lg rounded-2xl bg-slate-950/82 backdrop-blur-xl border border-white/10 p-6 sm:p-8 shadow-2xl space-y-6">
-            <div className="space-y-2.5 text-center">
-              <div className="text-xs font-medium text-sky-400 tracking-wide">
-                Full-Screen Hand-Tracked Arcade
-              </div>
-              <h1 className="font-display text-4xl sm:text-5xl font-bold tracking-tight text-white [text-wrap:balance]">
+        <div className="fixed inset-0 z-10 flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
+          <div className="w-full max-w-xl rounded-2xl bg-slate-950/88 backdrop-blur-xl border border-white/10 p-5 sm:p-7 shadow-2xl space-y-5 animate-fade-in my-auto">
+            <div className="text-center space-y-1.5">
+              <p className="text-xs font-medium text-sky-400">
+                {controlMode === 'laptop'
+                  ? 'Operation: Aegis Horizon · 5-Chapter Story & 2-Hand Beam Gun'
+                  : 'Exhibition & Phone Edition · Sticky 1-Hand Lock'}
+              </p>
+              <h1 className="font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
                 Gesture Defender
               </h1>
-              <p className="text-sm text-slate-300 leading-relaxed max-w-md mx-auto">
-                Pilot your starfighter across the full screen while your camera tracks hand gestures silently in the background.
+              <p className="text-xs sm:text-sm text-slate-400 max-w-md mx-auto">
+                {controlMode === 'laptop'
+                  ? 'Fire both cannons effortlessly with one hand, collect energy with Open Palm, blast with Closed Fist, and raise both hands for the Beam Gun.'
+                  : 'Angle-proof standing controls for phones & exhibitions. Locks strictly onto one active hand and ignores extra hands in frame.'}
               </p>
             </div>
 
-            {/* Compact 4-Gesture Reference */}
-            <div className="divide-y divide-white/8 border-y border-white/10 text-left">
-              <div className="py-2.5 flex items-center justify-between gap-4 text-sm">
-                <span className="font-semibold text-slate-100">Index Pointer</span>
-                <span className="text-slate-400 text-xs sm:text-sm text-right">
-                  Move ship &amp; dodge enemy fire
-                </span>
-              </div>
-              <div className="py-2.5 flex items-center justify-between gap-4 text-sm">
-                <span className="font-semibold text-sky-300">Finger Gun</span>
-                <span className="text-slate-400 text-xs sm:text-sm text-right">
-                  Move ship &amp; fire straight-ahead cannons
-                </span>
-              </div>
-              <div className="py-2.5 flex items-center justify-between gap-4 text-sm">
-                <span className="font-semibold text-rose-300">Open Palm (Hold)</span>
-                <span className="text-slate-400 text-xs sm:text-sm text-right">
-                  Charge Hyper-Bomb ring to 100%
-                </span>
-              </div>
-              <div className="py-2.5 flex items-center justify-between gap-4 text-sm">
-                <span className="font-semibold text-amber-300">Closed Fist</span>
-                <span className="text-slate-400 text-xs sm:text-sm text-right">
-                  Detonate Hyper-Bomb wave clear
-                </span>
-              </div>
+            {/* Mode Selector */}
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-900/95 border border-white/10">
+              <button
+                type="button"
+                id="btn_mode_laptop"
+                onClick={() => setControlMode('laptop')}
+                className={`h-11 px-3 rounded-lg text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+                  controlMode === 'laptop'
+                    ? 'bg-sky-500 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <Laptop className="w-4 h-4 shrink-0" />
+                <span>Laptop · 2-Hand Beam</span>
+              </button>
+              <button
+                type="button"
+                id="btn_mode_phone"
+                onClick={() => setControlMode('phone')}
+                className={`h-11 px-3 rounded-lg text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+                  controlMode === 'phone'
+                    ? 'bg-sky-500 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <Smartphone className="w-4 h-4 shrink-0" />
+                <span>Phone · 1-Hand Lock</span>
+              </button>
             </div>
 
-            {/* Difficulty Segmented Control */}
+            {/* Clear Unified Gesture Reference */}
+            <div className="divide-y divide-white/8 border-y border-white/10 text-left text-xs sm:text-sm">
+              <div className="py-2 flex items-center justify-between gap-4">
+                <span className="font-semibold text-sky-300">Index Slightly Up</span>
+                <span className="text-slate-400 text-right">
+                  Move ship &amp; fire BOTH twin cannons (Down = dodge)
+                </span>
+              </div>
+              <div className="py-2 flex items-center justify-between gap-4">
+                <span className="font-semibold text-emerald-300">2-Finger Peace (Up)</span>
+                <span className="text-slate-400 text-right">
+                  Move ship &amp; fire 3-Way Spread Shot
+                </span>
+              </div>
+              <div className="py-2 flex items-center justify-between gap-4">
+                <span className="font-semibold text-rose-300">Open Palm → Closed Fist</span>
+                <span className="text-slate-400 text-right">
+                  Collect energy with Open Palm, then close fist to blast
+                </span>
+              </div>
+              {controlMode === 'laptop' ? (
+                <div className="py-2 flex items-center justify-between gap-4">
+                  <span className="font-semibold text-amber-300">Raise Both Hands</span>
+                  <span className="text-slate-400 text-right">
+                    Fire Two-Hand Beam Gun (spread hands to widen beam)
+                  </span>
+                </div>
+              ) : (
+                <div className="py-2 flex items-center justify-between gap-4">
+                  <span className="font-semibold text-amber-300">Exhibition 1-Hand Lock</span>
+                  <span className="text-slate-400 text-right">
+                    Stays locked on 1 hand · Extra hands auto-ignored
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Difficulty & Best Score */}
             <div className="flex items-center justify-between gap-4">
-              <span className="text-xs font-medium text-slate-400">Difficulty</span>
+              <div className="text-xs text-slate-400 font-mono tabular-nums">
+                Best {stats.highScore.toLocaleString()}
+              </div>
               <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-900/90 border border-white/10">
                 {(['easy', 'normal', 'hard'] as const).map(diff => (
                   <button
@@ -1986,7 +1860,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                     type="button"
                     id={`btn_diff_${diff}`}
                     onClick={() => setDifficulty(diff)}
-                    className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold capitalize transition-colors cursor-pointer whitespace-nowrap ${
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold capitalize transition-colors cursor-pointer whitespace-nowrap ${
                       difficulty === diff
                         ? 'bg-sky-500 text-slate-950'
                         : 'text-slate-300 hover:text-white'
@@ -1999,7 +1873,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             </div>
 
             {/* Primary Actions */}
-            <div className="flex flex-col sm:flex-row gap-3 pt-1">
+            <div className="flex flex-col sm:flex-row gap-2.5">
               <button
                 type="button"
                 id="btn_play_start"
@@ -2008,7 +1882,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               >
                 {gestureLaunchProgress > 0.05
                   ? `Launching (${Math.round(gestureLaunchProgress * 100)}%)`
-                  : 'Start Game'}
+                  : controlMode === 'laptop'
+                    ? 'Start Campaign'
+                    : 'Start Solo Run'}
               </button>
               <button
                 type="button"
@@ -2023,16 +1899,16 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               </button>
             </div>
 
-            {/* Quiet Background Camera Status Line */}
-            <div className="flex items-center justify-between gap-3 pt-1 text-xs text-slate-400">
+            {/* Quiet Camera Status Line */}
+            <div className="flex items-center justify-between gap-3 text-xs text-slate-400">
               <span>
                 {cameraEnabled
-                  ? handDetected
-                    ? `Background camera locked · ${gestureMeta.name} detected`
-                    : 'Background camera active · Raise one hand or make a Finger Gun to start'
-                  : trackingStatus === 'loading'
-                    ? statusMessage
-                    : 'Camera paused · Mouse & keyboard ready'}
+                  ? handHud.handCount > 0
+                    ? controlMode === 'laptop'
+                      ? `Camera locked · ${handHud.handCount} hand${handHud.handCount > 1 ? 's' : ''} ready · Hold Index Up or Open Palm to start`
+                      : `1-Hand Lock active · ${GESTURE_NAMES[handHud.primaryGesture]}${handHud.ignoredCount > 0 ? ' (2nd hand ignored)' : ''}`
+                    : 'Background camera active · Hold Index Up or Open Palm to launch hands-free'
+                  : statusMessage || 'Camera paused · Touch, mouse & keyboard ready'}
               </span>
               {!cameraEnabled && trackingStatus !== 'loading' && (
                 <button
@@ -2045,7 +1921,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               )}
             </div>
 
-            <footer className="border-t border-white/10 pt-3.5 text-center text-xs text-slate-400 space-y-0.5">
+            <footer className="border-t border-white/10 pt-3 text-center text-xs text-slate-400 space-y-0.5">
               <div>Created by Member of Multiverse (Aaditya Wahal)</div>
               <div className="text-slate-500">All rights reserved under Webtigo Group</div>
             </footer>
@@ -2053,31 +1929,44 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         </div>
       )}
 
-      {/* === HOW TO PLAY / SETUP OVERLAY === */}
+      {/* === HOW TO PLAY OVERLAY === */}
       {gameStatus === 'instructions' && (
-        <div className="fixed inset-0 z-10 flex items-center justify-center p-4 sm:p-6 bg-slate-950/55 backdrop-blur-sm animate-fade-in">
-          <div className="w-full max-w-lg rounded-2xl bg-slate-950/90 backdrop-blur-xl border border-white/10 p-6 sm:p-8 shadow-2xl space-y-6">
-            <div className="space-y-1.5">
+        <div className="fixed inset-0 z-10 flex items-center justify-center p-4 sm:p-6 bg-slate-950/60 backdrop-blur-sm animate-fade-in overflow-y-auto">
+          <div className="w-full max-w-lg rounded-2xl bg-slate-950/92 border border-white/10 p-6 sm:p-7 shadow-2xl space-y-5 my-auto">
+            <div className="space-y-1">
               <h2 className="font-display text-2xl font-bold text-white">How to Play</h2>
-              <p className="text-sm text-slate-400">
-                Your webcam runs silently in the background with no video box blocking the arena.
+              <p className="text-xs sm:text-sm text-slate-400">
+                Your camera tracks silently in the background. Toggle the top-right Eye icon anytime to inspect hand lock.
               </p>
             </div>
 
-            <div className="space-y-4 text-sm text-slate-300 leading-relaxed">
-              <div className="space-y-1.5">
-                <h3 className="font-semibold text-slate-100">Background Hand Tracking Tips</h3>
-                <ul className="list-disc pl-5 space-y-1.5 text-slate-300">
-                  <li>Keep your playing hand 8 to 20 inches from the webcam in even room lighting.</li>
-                  <li>Use one hand in frame so tracking stays locked onto your index pointer.</li>
-                  <li>Want to check your framing? Toggle the small Eye icon in the top-right corner anytime.</li>
-                </ul>
-              </div>
-
-              <div className="space-y-1.5 border-t border-white/10 pt-4">
-                <h3 className="font-semibold text-slate-100">Mouse &amp; Keyboard Fallback</h3>
+            <div className="space-y-3.5 text-xs sm:text-sm text-slate-300 leading-relaxed">
+              <div>
+                <h3 className="font-semibold text-white mb-1">Index Slightly Up &amp; Down</h3>
                 <p className="text-slate-400">
-                  Move with mouse or WASD/Arrows, hold Left-Click or Space to fire, hold Right-Click or Shift to charge Hyper-Bomb, and release or press E to detonate. Press P or Esc to pause.
+                  Tilt your index finger slightly upward so laptop and phone cameras see it clearly—this steers your ship and fires both twin cannons automatically. Point your finger downward to dodge without shooting.
+                </p>
+              </div>
+              <div className="border-t border-white/10 pt-3">
+                <h3 className="font-semibold text-white mb-1">Open Palm Collect → Closed Fist Blast</h3>
+                <p className="text-slate-400">
+                  Hold an Open Palm to pull in glowing energy and fill your Nova ring (while blocking stray shots). Snap into a Closed Fist to unleash a Concussion Shot (25%+) or a full-screen Hyper-Nova Blast (60–100%).
+                </p>
+              </div>
+              <div className="border-t border-white/10 pt-3">
+                <h3 className="font-semibold text-white mb-1">
+                  {controlMode === 'laptop' ? 'Two-Hand Beam Gun (Laptop Mode)' : 'Exhibition 1-Hand Lock (Phone Mode)'}
+                </h3>
+                <p className="text-slate-400">
+                  {controlMode === 'laptop'
+                    ? 'Raise both hands together to fire the piercing Two-Hand Beam Gun. Bring hands closer together to focus higher boss DPS, or spread them wider to sweep enemy waves!'
+                    : 'Phone Mode locks strictly onto your primary hand even while standing in a crowd—extra hands or passersby are automatically ignored.'}
+                </p>
+              </div>
+              <div className="border-t border-white/10 pt-3">
+                <h3 className="font-semibold text-white mb-1">Mouse, Touch &amp; Keyboard Fallback</h3>
+                <p className="text-slate-400">
+                  Move with Mouse/Touch/WASD, fire with Click/Space, Q for 3-Way Spread, hold Shift/Right-Click to collect energy, press E (or release Right-Click) to blast, and hold B for Beam Gun.
                 </p>
               </div>
             </div>
@@ -2085,7 +1974,6 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             <div className="flex gap-3 pt-1">
               <button
                 type="button"
-                id="btn_back_title"
                 onClick={() => setGameStatus('title')}
                 className="flex-1 h-11 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/10 text-slate-200 font-medium text-sm transition-colors cursor-pointer whitespace-nowrap"
               >
@@ -2093,7 +1981,6 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               </button>
               <button
                 type="button"
-                id="btn_start_direct"
                 onClick={restartGame}
                 className="flex-1 h-11 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-sm transition-colors cursor-pointer whitespace-nowrap"
               >
@@ -2107,11 +1994,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       {/* === PAUSE OVERLAY === */}
       {gameStatus === 'paused' && (
         <div className="fixed inset-0 z-10 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-sm animate-fade-in">
-          <div className="w-full max-w-sm rounded-2xl bg-slate-950/90 border border-white/10 p-6 sm:p-7 shadow-2xl space-y-6 text-center">
+          <div className="w-full max-w-sm rounded-2xl bg-slate-950/92 border border-white/10 p-6 shadow-2xl space-y-5 text-center">
             <div className="space-y-1">
               <h2 className="font-display text-2xl font-bold text-white">Game Paused</h2>
-              <p className="text-sm text-slate-400 font-mono tabular-nums">
-                Score {stats.score.toLocaleString()} · Wave {stats.wave}
+              <p className="text-xs sm:text-sm text-slate-400 font-mono tabular-nums">
+                Score {stats.score.toLocaleString()} · {controlMode === 'laptop' ? `Ch.${stats.chapter} · ${activeChapter.title}` : `Wave ${stats.wave}`}
               </p>
             </div>
 
@@ -2142,51 +2029,93 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         </div>
       )}
 
+      {/* === CAMPAIGN VICTORY OVERLAY === */}
+      {gameStatus === 'victory' && (
+        <div className="fixed inset-0 z-10 flex items-center justify-center p-4 sm:p-6 bg-slate-950/70 backdrop-blur-md animate-fade-in">
+          <div className="w-full max-w-md rounded-2xl bg-slate-950/92 border border-white/10 p-6 sm:p-7 shadow-2xl space-y-5 text-center">
+            <div className="space-y-1.5">
+              <div className="text-xs font-semibold text-emerald-400">Operation: Aegis Horizon Complete</div>
+              <h2 className="font-display text-3xl font-bold text-white">Sovereign Destroyed</h2>
+              <p className="text-sm text-slate-400">
+                Cmdr. Aria Voss: “Outstanding flying, pilot. The Vespera armada is retreating across all five sectors.”
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-4 py-4 border-y border-white/10 text-left font-mono tabular-nums">
+              <div>
+                <div className="text-xs font-sans text-slate-400">Campaign Score</div>
+                <div className="text-2xl font-bold text-sky-400">{stats.score.toLocaleString()}</div>
+              </div>
+              <div>
+                <div className="text-xs font-sans text-slate-400">Best Score</div>
+                <div className="text-2xl font-bold text-slate-100">{stats.highScore.toLocaleString()}</div>
+              </div>
+              <div>
+                <div className="text-xs font-sans text-slate-400">Enemies Defeated</div>
+                <div className="text-lg font-semibold text-emerald-400">{stats.enemiesDefeated}</div>
+              </div>
+              <div>
+                <div className="text-xs font-sans text-slate-400">Mission Time</div>
+                <div className="text-lg font-semibold text-slate-200">{formatTime(stats.elapsedTime)}</div>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <button
+                type="button"
+                onClick={continueEndless}
+                className="flex-1 h-11 px-5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-sm transition-colors cursor-pointer whitespace-nowrap"
+              >
+                Continue Endless
+              </button>
+              <button
+                type="button"
+                onClick={() => setGameStatus('title')}
+                className="flex-1 h-11 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/10 text-slate-200 font-medium text-sm transition-colors cursor-pointer whitespace-nowrap"
+              >
+                Main Menu
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* === GAME OVER OVERLAY === */}
       {gameStatus === 'gameover' && (
         <div className="fixed inset-0 z-10 flex items-center justify-center p-4 sm:p-6 bg-slate-950/70 backdrop-blur-md animate-fade-in">
-          <div className="w-full max-w-md rounded-2xl bg-slate-950/92 border border-white/10 p-6 sm:p-8 shadow-2xl space-y-6 text-center">
+          <div className="w-full max-w-md rounded-2xl bg-slate-950/92 border border-white/10 p-6 sm:p-7 shadow-2xl space-y-5 text-center">
             <div className="space-y-1.5">
-              {isNewHighScore && (
-                <div className="text-xs font-semibold text-amber-400">New High Score</div>
-              )}
+              {isNewHighScore && <div className="text-xs font-semibold text-amber-400">New High Score</div>}
               <h2 className="font-display text-3xl font-bold text-white">Shield Depleted</h2>
               <p className="text-sm text-slate-400">
-                Your starfighter went down in Wave {stats.wave}.
+                {controlMode === 'laptop'
+                  ? `Fallen in Chapter ${stats.chapter}: ${activeChapter.title} (Wave ${stats.wave}).`
+                  : `Your starfighter went down in Wave ${stats.wave}.`}
               </p>
             </div>
 
             <div className="grid grid-cols-2 gap-4 py-4 border-y border-white/10 text-left font-mono tabular-nums">
               <div>
                 <div className="text-xs font-sans text-slate-400">Final Score</div>
-                <div className="text-2xl font-bold text-sky-400">
-                  {stats.score.toLocaleString()}
-                </div>
+                <div className="text-2xl font-bold text-sky-400">{stats.score.toLocaleString()}</div>
               </div>
               <div>
                 <div className="text-xs font-sans text-slate-400">Best Score</div>
-                <div className="text-2xl font-bold text-slate-100">
-                  {stats.highScore.toLocaleString()}
-                </div>
+                <div className="text-2xl font-bold text-slate-100">{stats.highScore.toLocaleString()}</div>
               </div>
               <div>
                 <div className="text-xs font-sans text-slate-400">Enemies Defeated</div>
-                <div className="text-lg font-semibold text-emerald-400">
-                  {stats.enemiesDefeated}
-                </div>
+                <div className="text-lg font-semibold text-emerald-400">{stats.enemiesDefeated}</div>
               </div>
               <div>
                 <div className="text-xs font-sans text-slate-400">Time Survived</div>
-                <div className="text-lg font-semibold text-slate-200">
-                  {formatTime(stats.elapsedTime)}
-                </div>
+                <div className="text-lg font-semibold text-slate-200">{formatTime(stats.elapsedTime)}</div>
               </div>
             </div>
 
             <div className="flex gap-3">
               <button
                 type="button"
-                id="btn_gameover_back"
                 onClick={() => setGameStatus('title')}
                 className="flex-1 h-11 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/10 text-slate-200 font-medium text-sm transition-colors cursor-pointer whitespace-nowrap"
               >
@@ -2194,17 +2123,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               </button>
               <button
                 type="button"
-                id="btn_gameover_retry"
                 onClick={restartGame}
                 className="flex-1 h-11 px-5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-sm transition-colors flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
               >
                 <RotateCcw className="w-4 h-4" />
                 Play Again
               </button>
-            </div>
-
-            <div className="pt-1 text-xs text-slate-500">
-              Created by Member of Multiverse (Aaditya Wahal) · All rights reserved under Webtigo Group
             </div>
           </div>
         </div>

@@ -1,20 +1,29 @@
 /**
- * Gesture Defender Types
+ * Gesture Defender — Dual-Version Architecture Types
+ * - 'laptop': 1-hand twin cannons + 2-hand Beam Gun + 5-Chapter Story Campaign
+ * - 'phone':  Exhibition 1-Hand Lock with angle-proof standing gestures
  */
+
+export type ControlMode = 'laptop' | 'phone';
 
 export enum GestureType {
   NONE = 'NONE',
-  INDEX_POINTING = 'INDEX_POINTING',
-  FINGER_GUN = 'FINGER_GUN',
-  OPEN_PALM = 'OPEN_PALM',
-  CLOSED_FIST = 'CLOSED_FIST'
+  INDEX_UP = 'INDEX_UP',       // Index finger slightly up -> Move & fire BOTH twin cannons
+  INDEX_DOWN = 'INDEX_DOWN',   // Index finger pointing down -> Agile dodge without firing
+  PEACE_SIGN = 'PEACE_SIGN',   // 2 fingers up -> Move & fire 3-Way Spread Shot
+  OPEN_PALM = 'OPEN_PALM',     // Open palm -> Collect & charge energy ring + soft shield
+  CLOSED_FIST = 'CLOSED_FIST'  // Closed fist -> Shoot/detonate collected energy blast
 }
+
+export type HandSide = 'left' | 'right';
 
 export type Difficulty = 'easy' | 'normal' | 'hard';
 
 export type TrackingStatus = 'idle' | 'loading' | 'ready' | 'error';
 
-export type GameStatus = 'title' | 'instructions' | 'playing' | 'paused' | 'gameover';
+export type GameStatus = 'title' | 'instructions' | 'playing' | 'paused' | 'victory' | 'gameover';
+
+export type WeaponMode = 'twin' | 'spread' | 'collecting' | 'nova' | 'beam' | 'dodge' | 'standby';
 
 export interface Point2D {
   x: number;
@@ -27,13 +36,56 @@ export interface Landmark {
   z: number;
 }
 
-export interface TrackingResult {
+export interface TrackedHand {
+  side: HandSide;
   gesture: GestureType;
-  cursorPosition: Point2D | null; // Normalized camera position (0 to 1)
-  rawHandCenter: Point2D | null;  // Normalized palm center (0 to 1)
+  /** Mirrored screen coordinates [0..1], 0 = left edge, 1 = right edge */
+  screenX: number;
+  /** Normalized vertical coordinate [0..1], 0 = top, 1 = bottom */
+  screenY: number;
+  /** Apparent hand size (palm span in normalized frame units) for crowd filtering */
+  palmSpan: number;
   confidence: number;
-  isLeftHand: boolean;
-  landmarks: Landmark[] | null;
+  landmarks: Landmark[];
+}
+
+export interface HandTrackingFrame {
+  mode: ControlMode;
+  primaryHand: TrackedHand | null;
+  leftHand: TrackedHand | null;
+  rightHand: TrackedHand | null;
+  ignoredHands: TrackedHand[];
+  handCount: number;
+  controlPoint: Point2D | null;
+  /** Horizontal distance between left & right hands [0..1] in Laptop mode (controls Beam width vs focus) */
+  handSpread: number;
+  /** True when both hands are actively held up in Laptop mode to fire the Two-Hand Beam Gun */
+  twoHandBeamActive: boolean;
+  bothOpen: boolean;
+  bothFist: boolean;
+}
+
+export interface HandHudSummary {
+  handCount: number;
+  ignoredCount: number;
+  primaryGesture: GestureType;
+  leftGesture: GestureType;
+  rightGesture: GestureType;
+  twoHandBeamActive: boolean;
+  bothFist: boolean;
+}
+
+export interface StoryChapter {
+  chapter: number;
+  title: string;
+  sector: string;
+  waveStart: number;
+  commander: string;
+  briefing: string;
+  objective: string;
+  accentColor: string;
+  bgTint: string;
+  bossName?: string;
 }
 
 export interface SpaceShipState {
@@ -46,10 +98,16 @@ export interface SpaceShipState {
   width: number;
   height: number;
   shield: number;
-  chargeProgress: number; // 0 to 1
-  isCharging: boolean;
-  hitFlash: number;       // 0 to 1
-  aimAngle: number;       // radians, -PI/2 is straight up
+  maxShield: number;
+  /** 0..100 collected charge energy (filled by Open Palm, blasted by Closed Fist, fuels 2-Hand Beam) */
+  chargeEnergy: number;
+  isCollecting: boolean;
+  isBeamActive: boolean;
+  beamHalfWidth: number;
+  leftRecoil: number;
+  rightRecoil: number;
+  hitFlash: number;
+  activeWeapon: WeaponMode;
 }
 
 export interface Projectile {
@@ -62,6 +120,8 @@ export interface Projectile {
   damage: number;
   color: string;
   isPlayer: boolean;
+  kind: 'plasma' | 'spread' | 'pulse' | 'enemy';
+  life: number;
 }
 
 export interface Enemy {
@@ -72,19 +132,20 @@ export interface Enemy {
   vy: number;
   width: number;
   height: number;
-  type: 'scout' | 'bomber' | 'boss' | 'kamikaze';
+  type: 'scout' | 'raider' | 'brute' | 'interceptor' | 'carrier' | 'sovereign';
   health: number;
   maxHealth: number;
   points: number;
   color: string;
   shootCooldown: number;
   speed: number;
-  pulseTimer: number;
+  phaseTimer: number;
   hitFlash: number;
+  isBoss?: boolean;
+  bossTitle?: string;
 }
 
 export interface Particle {
-  id: string;
   x: number;
   y: number;
   vx: number;
@@ -94,11 +155,10 @@ export interface Particle {
   color: string;
   alpha: number;
   decay: number;
-  style: 'spark' | 'smoke' | 'shockwave' | 'ring';
+  style: 'spark' | 'ring';
 }
 
 export interface FloatingText {
-  id: string;
   x: number;
   y: number;
   text: string;
@@ -112,8 +172,8 @@ export interface GameStats {
   score: number;
   highScore: number;
   wave: number;
+  chapter: number;
   enemiesDefeated: number;
-  bombsDetonated: number;
-  projectilesFired: number;
-  elapsedTime: number; // seconds
+  superKills: number;
+  elapsedTime: number;
 }
