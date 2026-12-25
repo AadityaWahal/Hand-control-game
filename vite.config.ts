@@ -52,7 +52,7 @@ function mediaPipeWasmPlugin(): Plugin {
 
 export default defineConfig(() => {
   return {
-    base: '/',
+    base: './',
     plugins: [react(), tailwindcss(), mediaPipeWasmPlugin()],
     resolve: {
       alias: {

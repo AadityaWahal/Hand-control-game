@@ -19,12 +19,7 @@ import {
   selectPrimaryHand
 } from '../gestureLogic';
 
-const CDN_WASM_SOURCES = [
-  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/wasm',
-  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.8/wasm'
-];
-const MODEL_URL =
-  'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const LOCAL_MODEL_URL = './models/hand_landmarker.task?v=7819105';
 
 const INFERENCE_INTERVAL_MS = 34;
 const LOCK_GRACE_MS = 450;
@@ -235,45 +230,39 @@ export function useHandTracking(sensitivity: SensitivityLevel = 'normal') {
     setStatusMessage('Loading hand tracking model...');
 
     try {
-      const wasmSources: string[] = [];
-      if (typeof window !== 'undefined' && window.location?.origin) {
-        const localBase = `${window.location.origin}/wasm`;
-        if (await isLocalWasmAvailable(localBase)) {
-          wasmSources.push(localBase);
-        }
+      const localBase = new URL('./wasm/', window.location.href).toString();
+      if (!(await isLocalWasmAvailable(localBase))) {
+        throw new Error('Local MediaPipe WASM assets unavailable');
       }
-      wasmSources.push(...CDN_WASM_SOURCES);
 
       let landmarker: HandLandmarker | null = null;
       let lastErr: unknown = null;
 
-      for (const wasmBase of wasmSources) {
-        try {
-          const vision = await FilesetResolver.forVisionTasks(wasmBase);
-          // Detect up to 2 hands internally so Sticky 1-Hand Lock actively ignores bystanders/extra hands
-          const optionsBase = {
-            runningMode: 'VIDEO' as const,
-            numHands: 2,
-            minHandDetectionConfidence: 0.55,
-            minHandPresenceConfidence: 0.55,
-            minTrackingConfidence: 0.55
-          };
+      try {
+        const vision = await FilesetResolver.forVisionTasks(localBase);
+        const modelUrl = new URL(LOCAL_MODEL_URL, window.location.href).toString();
+        // Detect up to 2 hands internally so Sticky 1-Hand Lock actively ignores bystanders/extra hands
+        const optionsBase = {
+          runningMode: 'VIDEO' as const,
+          numHands: 2,
+          minHandDetectionConfidence: 0.55,
+          minHandPresenceConfidence: 0.55,
+          minTrackingConfidence: 0.55
+        };
 
-          try {
-            landmarker = await HandLandmarker.createFromOptions(vision, {
-              ...optionsBase,
-              baseOptions: { modelAssetPath: MODEL_URL, delegate: 'GPU' }
-            });
-          } catch {
-            landmarker = await HandLandmarker.createFromOptions(vision, {
-              ...optionsBase,
-              baseOptions: { modelAssetPath: MODEL_URL, delegate: 'CPU' }
-            });
-          }
-          if (landmarker) break;
-        } catch (err) {
-          lastErr = err;
+        try {
+          landmarker = await HandLandmarker.createFromOptions(vision, {
+            ...optionsBase,
+            baseOptions: { modelAssetPath: modelUrl, delegate: 'GPU' }
+          });
+        } catch {
+          landmarker = await HandLandmarker.createFromOptions(vision, {
+            ...optionsBase,
+            baseOptions: { modelAssetPath: modelUrl, delegate: 'CPU' }
+          });
         }
+      } catch (err) {
+        lastErr = err;
       }
 
       if (!landmarker) {

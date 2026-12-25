@@ -97,9 +97,21 @@ function readHighScore(): number {
   }
 }
 
-function saveHighScore(val: number) {
+function readHighScoreName(): string {
+  try {
+    const name = (localStorage.getItem('gestureDefenderHighScoreName') || '').trim();
+    return name.slice(0, 20);
+  } catch {
+    return '';
+  }
+}
+
+function saveHighScore(val: number, name?: string) {
   try {
     localStorage.setItem('gestureDefenderHighScore', String(val));
+    if (name !== undefined) {
+      localStorage.setItem('gestureDefenderHighScoreName', name.trim().slice(0, 20));
+    }
   } catch {
     // Ignore storage restrictions
   }
@@ -135,6 +147,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [isNewHighScore, setIsNewHighScore] = useState<boolean>(false);
   const [gestureLaunchProgress, setGestureLaunchProgress] = useState<number>(0);
+  const [highScoreName, setHighScoreName] = useState<string>(() => readHighScoreName());
+  const [pendingHighScoreName, setPendingHighScoreName] = useState<number | null>(null);
+  const [nameInput, setNameInput] = useState<string>('');
 
   const [stats, setStats] = useState<GameStats>(() => ({
     score: 0,
@@ -172,7 +187,6 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const gameStatusRef = useRef<GameStatus>(gameStatus);
   const difficultyRef = useRef<Difficulty>(difficulty);
   const soundEnabledRef = useRef<boolean>(soundEnabled);
-  const endlessAfterVictoryRef = useRef<boolean>(false);
 
   const scoreRef = useRef<number>(0);
   const highScoreRef = useRef<number>(readHighScore());
@@ -440,6 +454,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       savedHighScoreRef.current = highScoreRef.current;
       saveHighScore(highScoreRef.current);
       setIsNewHighScore(true);
+      setPendingHighScoreName(highScoreRef.current);
     }
     setStats({
       score: scoreRef.current,
@@ -452,6 +467,25 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     });
   }, []);
 
+  const submitHighScoreName = useCallback(() => {
+    if (pendingHighScoreName === null) return;
+    const cleanName = nameInput.trim().slice(0, 20);
+    if (!cleanName) return;
+
+    saveHighScore(pendingHighScoreName, cleanName);
+    setHighScoreName(cleanName);
+    setNameInput('');
+    setPendingHighScoreName(null);
+  }, [nameInput, pendingHighScoreName]);
+
+  const skipHighScoreName = useCallback(() => {
+    if (pendingHighScoreName === null) return;
+    saveHighScore(pendingHighScoreName, 'Anonymous');
+    setHighScoreName('Anonymous');
+    setNameInput('');
+    setPendingHighScoreName(null);
+  }, [pendingHighScoreName]);
+
   const restartGame = useCallback(() => {
     ensureAudioInit();
     const { width, height } = viewportRef.current;
@@ -463,7 +497,6 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     bombsDetonatedRef.current = 0;
     elapsedTimeRef.current = 0;
     bossActiveRef.current = false;
-    endlessAfterVictoryRef.current = false;
     spawnedBossChaptersRef.current = new Set();
     statsDirtyRef.current = false;
 
@@ -519,14 +552,6 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     setGameStatus('playing');
     showTransmission(STORY_CHAPTERS[0]);
   }, [ensureAudioInit, setGameStatus, showTransmission, syncStatsSnapshot]);
-
-  const continueEndless = useCallback(() => {
-    endlessAfterVictoryRef.current = true;
-    waveRef.current += 1;
-    shipRef.current.shield = Math.min(100, shipRef.current.shield + 40);
-    shipRef.current.chargeEnergy = 100;
-    setGameStatus('playing');
-  }, [setGameStatus]);
 
   const toggleFullscreen = useCallback(() => {
     try {
@@ -637,7 +662,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         screenShakeRef.current = 10;
         playSound('victory');
 
-        if (enemy.type === 'sovereign' && !endlessAfterVictoryRef.current) {
+        if (enemy.type === 'sovereign') {
           syncStatsSnapshot();
           setGameStatus('victory');
           return;
@@ -1770,6 +1795,13 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               <p className="text-xs sm:text-sm text-slate-400 max-w-md mx-auto">
                 One seamless single-hand experience for laptop and mobile. Locks onto your active hand and ignores bystanders or split-second glitches.
               </p>
+              <div className="inline-flex items-center gap-2 rounded-full border border-amber-400/20 bg-amber-400/10 px-3 py-1.5 text-xs">
+                <span className="font-semibold text-amber-300">High Score</span>
+                <span className="font-mono text-white">{stats.highScore.toLocaleString()}</span>
+                <span className="text-slate-400">
+                  {highScoreName ? `by ${highScoreName}` : 'No pilot name yet'}
+                </span>
+              </div>
             </div>
 
             {/* Unified 1-Hand Gesture Reference */}
@@ -2044,10 +2076,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             <div className="flex flex-col sm:flex-row gap-2.5">
               <button
                 type="button"
-                onClick={continueEndless}
+                onClick={restartGame}
                 className="flex-1 h-11 px-5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-sm transition-colors cursor-pointer whitespace-nowrap"
               >
-                Continue Endless
+                New Game
               </button>
               <button
                 type="button"
@@ -2106,10 +2138,56 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 className="flex-1 h-11 px-5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-sm transition-colors flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
               >
                 <RotateCcw className="w-4 h-4" />
-                Play Again
+                New Game
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {(gameStatus === 'gameover' || gameStatus === 'victory') && pendingHighScoreName !== null && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-fade-in">
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              submitHighScoreName();
+            }}
+            className="w-full max-w-sm rounded-2xl border border-amber-400/30 bg-slate-950 p-6 shadow-2xl space-y-4 text-center"
+          >
+            <div className="space-y-1">
+              <div className="text-xs font-bold uppercase tracking-widest text-amber-400">New High Score</div>
+              <h2 className="font-display text-2xl font-bold text-white">Name this record</h2>
+              <p className="text-sm text-slate-400">
+                Your score: <span className="font-mono text-sky-300">{pendingHighScoreName.toLocaleString()}</span>
+              </p>
+            </div>
+            <input
+              type="text"
+              value={nameInput}
+              onChange={(event) => setNameInput(event.target.value)}
+              maxLength={20}
+              autoFocus
+              aria-label="High score player name"
+              placeholder="Enter your name"
+              className="h-12 w-full rounded-xl border border-white/15 bg-slate-900 px-4 text-center text-white outline-none placeholder:text-slate-500 focus:border-sky-400"
+            />
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={skipHighScoreName}
+                className="h-11 flex-1 rounded-xl border border-white/10 text-slate-400 hover:text-white hover:bg-white/5 transition-colors"
+              >
+                Skip
+              </button>
+              <button
+                type="submit"
+                disabled={!nameInput.trim()}
+                className="h-11 flex-1 rounded-xl bg-amber-400 text-slate-950 font-semibold disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Save Name
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>
